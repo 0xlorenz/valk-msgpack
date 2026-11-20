@@ -1,0 +1,415 @@
+use msgpack
+use valk.json
+use valk.time
+
+enum Status : i32 {
+    pending (0)
+    active (1)
+    archived (2)
+}
+
+struct Point {
+    x: i32 $tag(msgpack: "px")
+    y: i32 $tag(msgpack: "py", omitempty)
+    scratch: i32 (99) $tag(msgpack: "-")
+}
+
+class Profile {
+    id: u64 $tag(msgpack: "user_id")
+    name: String `msgpack: "full_name"`
+    secret: String ("hidden") $tag(msgpack: "-")
+    bio: ?String (null) `msgpack: "bio", omitempty`
+    nickname: String ("") $tag(omitempty)
+    score: int (0) $tag(omitempty)
+    ratio: f32 (0.0) $tag(omitempty)
+    active: bool (false) $tag(omitempty)
+    tags: Array[String] (.{}) $tag(omitempty)
+    meta: Map[int] (.{}) $tag(omitempty)
+    labels: HashSet[String] (.{}) $tag(omitempty)
+    queue: Deque[int] (.{}) $tag(omitempty)
+    extra: FlatMap[String, int] (.{}) $tag(omitempty)
+    payload: msgpack.Binary (.from_string("")) $tag(omitempty)
+    dyn: msgpack.Value (.nil()) $tag(omitempty)
+}
+
+class NestedConfig {
+    title: String
+    status: Status
+    origin: Point
+    created_at: msgpack.Timestamp
+    raw: msgpack.Binary
+    ext_val: msgpack.Ext
+    note: ?String (null)
+    retries: u8 (3)
+}
+
+class GenericBox[T] {
+    value: T $tag(msgpack: "item")
+    label: String ("") $tag(omitempty)
+}
+
+class AllPrimitives {
+    b: bool
+    v_i8: i8
+    v_i16: i16
+    v_i32: i32
+    v_i64: i64
+    v_u8: u8
+    v_u16: u16
+    v_u32: u32
+    v_u64: u64
+    v_f32: f32
+    v_f64: f64
+    s: String
+}
+
+class CustomHookType {
+    code: String
+    num: int
+
+    + fn to_msgpack() msgpack.Value {
+        return msgpack.Value.from_str(this.code + ":" + this.num)
+    }
+
+    + static fn from_msgpack(value: msgpack.Value) SELF !msgpack.Error {
+        let text = value.str_value() !>
+        let parts = text.split(":")
+        if parts.length != 2 {
+            throw .type_mismatch { message: "Expected code:num" }
+        }
+        let n = parts[1].to_int() ! throw .type_mismatch { message: "Invalid integer in custom hook" }
+        return CustomHookType { code: parts[0], num: n }
+    }
+}
+
+class DirectWriteHook {
+    tag_id: u16
+
+    + fn write_msgpack(out: ByteBuffer) {
+        out.write_byte(0xc4) // bin 8
+        out.write_byte(2)
+        out.write_u16_be(this.tag_id)
+    }
+}
+
+class JsonStringFallback {
+    label: String
+
+    + fn to_json_string() String {
+        return "json:" + this.label
+    }
+}
+
+class JsonValueFallback {
+    n: int
+
+    + fn to_json_value() json.Value {
+        return json.new_object(Map[json.Value]{ "doubled" => this.n * 2 })
+    }
+}
+
+class EventWithDate {
+    name: String
+    at: time.DateTime
+}
+
+class CycleNode {
+    name: String
+    next: ?CycleNode (null)
+}
+
+test "All primitive types typed round-trip" {
+    let p = AllPrimitives {
+        b: true
+        v_i8: -128
+        v_i16: -32768
+        v_i32: -2147483648
+        v_i64: i64.$min
+        v_u8: 255
+        v_u16: 65535
+        v_u32: 4294967295
+        v_u64: u64.$max
+        v_f32: 1.5
+        v_f64: 3.141592653589793
+        s: "valk-msgpack"
+    }
+    let bytes = msgpack.encode(p)
+    let back = msgpack.decode_to[AllPrimitives](bytes) ! panic(E.message)
+    assert(back.b == p.b)
+    assert(back.v_i8 == p.v_i8)
+    assert(back.v_i16 == p.v_i16)
+    assert(back.v_i32 == p.v_i32)
+    assert(back.v_i64 == p.v_i64)
+    assert(back.v_u8 == p.v_u8)
+    assert(back.v_u16 == p.v_u16)
+    assert(back.v_u32 == p.v_u32)
+    assert(back.v_u64 == p.v_u64)
+    assert(back.v_f32 == p.v_f32)
+    assert(back.v_f64 == p.v_f64)
+    assert(back.s == p.s)
+}
+
+test "Typed integer and float range overflow checks" {
+    // 256 -> u8 throws .type_mismatch
+    let u8_over = false
+    msgpack.decode_to[u8](msgpack.encode(256)) ! {
+        assert(E == .type_mismatch)
+        u8_over = true
+    }
+    assert(u8_over)
+
+    // -1 -> u8 throws .type_mismatch
+    let u8_neg = false
+    msgpack.decode_to[u8](msgpack.encode(-1)) ! {
+        assert(E == .type_mismatch)
+        u8_neg = true
+    }
+    assert(u8_neg)
+
+    // 128 -> i8 throws .type_mismatch
+    let i8_over = false
+    msgpack.decode_to[i8](msgpack.encode(128)) ! {
+        assert(E == .type_mismatch)
+        i8_over = true
+    }
+    assert(i8_over)
+
+    // 1e300 -> f32 throws .type_mismatch
+    let f32_over = false
+    msgpack.decode_to[f32](msgpack.encode(1e300)) ! {
+        assert(E == .type_mismatch)
+        f32_over = true
+    }
+    assert(f32_over)
+
+    // Nullable primitive
+    let opt_none: ?int = null
+    let raw_none = msgpack.encode(opt_none)
+    assert(to_hex(raw_none) == "c0")
+    let dec_none = msgpack.decode_to[?int](raw_none) ! panic(E.message)
+    assert(!isset(dec_none))
+
+    let opt_some: ?int = 77
+    let dec_some = msgpack.decode_to[?int](msgpack.encode(opt_some)) ! panic(E.message)
+    assert(isset(dec_some) && dec_some == 77)
+}
+
+test "Field tags: rename ($tag and backtick), skip (-), and omitempty" {
+    // All omitempty fields empty -> only user_id and full_name encoded!
+    let sparse = Profile {
+        id: 42
+        name: "Alice"
+        secret: "top-secret"
+    }
+    let raw_sparse = msgpack.encode(sparse)
+    let val_sparse = msgpack.decode(raw_sparse) ! panic(E.message)
+    assert(val_sparse.is_map)
+    assert(val_sparse.length == 2)
+    assert(val_sparse["user_id"].uint == 42)
+    assert(val_sparse["full_name"].str == "Alice")
+    assert(!val_sparse.has("secret"))
+    assert(!val_sparse.has("bio"))
+    assert(!val_sparse.has("nickname"))
+    assert(!val_sparse.has("score"))
+    assert(!val_sparse.has("tags"))
+    assert(!val_sparse.has("payload"))
+
+    // Decode sparse back -> omitted fields get defaults, skipped field gets default "hidden"
+    let decoded_sparse = val_sparse.to_type[Profile]() ! panic(E.message)
+    assert(decoded_sparse.id == 42)
+    assert(decoded_sparse.name == "Alice")
+    assert(decoded_sparse.secret == "hidden")
+    assert(!isset(decoded_sparse.bio))
+    assert(decoded_sparse.nickname == "")
+    assert(decoded_sparse.score == 0)
+    assert(decoded_sparse.tags.length == 0)
+
+    // Populated fields are all encoded and round-trip cleanly
+    let labels = HashSet[String]{}
+    labels.add("core")
+    let queue = Deque[int]{}
+    queue.push_back(10)
+    queue.push_back(20)
+    let extra = FlatMap[String, int]{ "k" => 5 }
+
+    let full = Profile {
+        id: 99
+        name: "Bob"
+        secret: "ignored"
+        bio: "Systems engineer"
+        nickname: "bobby"
+        score: 120
+        ratio: 0.75
+        active: true
+        tags: Array[String]{ "valk", "msgpack" }
+        meta: Map[int]{ "rank" => 1 }
+        labels: labels
+        queue: queue
+        extra: extra
+        payload: msgpack.Binary.new(from_hex("cafebabe"))
+        dyn: msgpack.Value.from_int(7)
+    }
+    let raw_full = msgpack.encode(full)
+    let val_full = msgpack.decode(raw_full) ! panic(E.message)
+    assert(val_full.length == 14) // 15 fields minus 1 skipped ("secret")
+    assert(!val_full.has("secret"))
+    assert(val_full["bio"].str == "Systems engineer")
+    assert(val_full["payload"].is_bin)
+
+    let back_full = msgpack.decode_to[Profile](raw_full) ! panic(E.message)
+    assert(back_full.id == 99)
+    assert(back_full.name == "Bob")
+    assert(back_full.secret == "hidden")
+    assert(isset(back_full.bio) && back_full.bio == "Systems engineer")
+    assert(back_full.nickname == "bobby")
+    assert(back_full.score == 120)
+    assert(back_full.ratio == 0.75)
+    assert(back_full.active)
+    assert(back_full.tags.length == 2 && back_full.tags[1] == "msgpack")
+    assert((back_full.meta.get("rank") !? 0) == 1)
+    assert(back_full.labels.has("core"))
+    assert(back_full.queue.length == 2)
+    assert((back_full.extra.get("k") !? 0) == 5)
+    assert(to_hex(back_full.payload.data) == "cafebabe")
+    assert(back_full.dyn.int == 7)
+}
+
+test "Structs, nested classes, enums, Binary, Ext, Timestamp, generics" {
+    let pt = Point { x: 10, y: 0, scratch: 123 }
+    let pt_val = msgpack.from(pt)
+    assert(pt_val.length == 1) // y omitted (0), scratch skipped (-)
+    assert(pt_val["px"].int == 10)
+    let pt_back = pt_val.to_type[Point]() ! panic(E.message)
+    assert(pt_back.x == 10 && pt_back.y == 0 && pt_back.scratch == 99)
+
+    let ts = msgpack.Timestamp.new(1700000000, 250_000_000) ! panic(E.message)
+    let cfg = NestedConfig {
+        title: "svc"
+        status: Status.active
+        origin: Point { x: -5, y: 8, scratch: 1 }
+        created_at: ts
+        raw: msgpack.Binary.new(from_hex("000102"))
+        ext_val: msgpack.Ext.new(12, "extdata")
+    }
+    let raw = msgpack.encode(cfg)
+    let back = msgpack.decode_to[NestedConfig](raw) ! panic(E.message)
+    assert(back.title == "svc")
+    assert(back.status == Status.active)
+    assert(back.origin.x == -5 && back.origin.y == 8 && back.origin.scratch == 99)
+    assert(back.created_at == ts)
+    assert(back.raw == cfg.raw)
+    assert(back.ext_val == cfg.ext_val)
+    assert(!isset(back.note))
+    assert(back.retries == 3)
+
+    // Generic class with tags
+    let box = GenericBox[int]{ value: 55 }
+    let box_val = msgpack.from(box)
+    assert(box_val.length == 1 && box_val["item"].int == 55)
+    let box_back = box_val.to_type[GenericBox[int]]() ! panic(E.message)
+    assert(box_back.value == 55 && box_back.label == "")
+
+    // Invalid enum value throws .type_mismatch
+    let bad_enum = false
+    msgpack.decode_to[Status](msgpack.encode(99)) ! {
+        assert(E == .type_mismatch)
+        bad_enum = true
+    }
+    assert(bad_enum)
+}
+
+test "Missing required field, unknown fields ignored, and wrong field type" {
+    // Missing required "full_name" throws .missing_field
+    let partial = msgpack.Value.from_map(Map[msgpack.Value]{
+        "user_id" => msgpack.Value.from_int(1)
+        "extra_unknown" => msgpack.Value.from_str("ignored")
+    })
+    let missing_err = false
+    partial.to_type[Profile]() ! {
+        assert(E == .missing_field)
+        missing_err = true
+    }
+    assert(missing_err)
+
+    // Unknown extra fields are ignored when all required fields are present
+    let with_extra = msgpack.Value.from_map(Map[msgpack.Value]{
+        "user_id" => msgpack.Value.from_int(7)
+        "full_name" => msgpack.Value.from_str("Eve")
+        "unknown_field" => msgpack.Value.from_bool(true)
+    })
+    let eve = with_extra.to_type[Profile]() ! panic(E.message)
+    assert(eve.id == 7 && eve.name == "Eve")
+
+    // Wrong type for field throws .type_mismatch
+    let wrong = msgpack.Value.from_map(Map[msgpack.Value]{
+        "user_id" => msgpack.Value.from_str("not-a-number")
+        "full_name" => msgpack.Value.from_str("Eve")
+    })
+    let wrong_err = false
+    wrong.to_type[Profile]() ! {
+        assert(E == .type_mismatch)
+        wrong_err = true
+    }
+    assert(wrong_err)
+}
+
+test "Non-string HashMap keys and json.Value interoperability" {
+    let imap = HashMap[int, String]{ 1 => "one", -2 => "minus two", 300 => "three hundred" }
+    let encoded = msgpack.encode(imap)
+    let val = msgpack.decode(encoded) ! panic(E.message)
+    assert(val.is_map && val.length == 3)
+    assert((val.get_key(msgpack.Value.from_int(-2)) ! panic(E.message)).str == "minus two")
+
+    let decoded = msgpack.decode_to[HashMap[int, String]](encoded) ! panic(E.message)
+    assert(decoded.length == 3)
+    assert((decoded.get(1) !? "") == "one")
+    assert((decoded.get(-2) !? "") == "minus two")
+    assert((decoded.get(300) !? "") == "three hundred")
+
+    // json.Value round-trip
+    let jv = json.decode("{\"ok\":true,\"nums\":[1,2.5],\"msg\":\"hi\"}") ! panic("bad json")
+    let raw_jv = msgpack.encode(jv)
+    let back_jv = msgpack.decode_to[json.Value](raw_jv) ! panic(E.message)
+    assert(back_jv["ok"].bool == true)
+    assert(back_jv["nums"][0].int == 1)
+    assert(back_jv["nums"][1].float == 2.5)
+    assert(back_jv["msg"].string == "hi")
+}
+
+test "Custom hooks (to_msgpack/from_msgpack, write_msgpack, to_json_string) and cycle safety" {
+    let custom = CustomHookType { code: "ERR", num: 404 }
+    let raw = msgpack.encode(custom)
+    let val = msgpack.decode(raw) ! panic(E.message)
+    assert(val.is_str && val.str == "ERR:404")
+    let back = msgpack.decode_to[CustomHookType](raw) ! panic(E.message)
+    assert(back.code == "ERR" && back.num == 404)
+
+    let direct = DirectWriteHook { tag_id: 0x1234 }
+    let raw_direct = msgpack.encode(direct)
+    assert(to_hex(raw_direct) == "c4021234")
+
+    let fallback = JsonStringFallback { label: "alpha" }
+    let val_fb = msgpack.decode(msgpack.encode(fallback)) ! panic(E.message)
+    assert(val_fb.is_str && val_fb.str == "json:alpha")
+
+    let jv_fb = JsonValueFallback { n: 21 }
+    let val_jv = msgpack.decode(msgpack.encode(jv_fb)) ! panic(E.message)
+    assert(val_jv.is_map && val_jv["doubled"].int == 42)
+
+    // time.DateTime field inside a class encodes as Timestamp ext -1
+    let dt = time.DateTime.new(2025, 6, 15, 10, 20, 30, 500_000) ! panic("bad date")
+    let ev = EventWithDate { name: "deploy", at: dt }
+    let ev_val = msgpack.from(ev)
+    assert(ev_val["at"].is_timestamp)
+    let ev_back = ev_val.to_type[EventWithDate]() ! panic(E.message)
+    assert(ev_back.name == "deploy" && ev_back.at.unix_us() == dt.unix_us())
+
+    // Cyclic class encodes safely without stack overflow
+    let n1 = CycleNode { name: "a" }
+    let n2 = CycleNode { name: "b", next: n1 }
+    n1.next = n2
+    let cyc_val = msgpack.decode(msgpack.encode(n1)) ! panic(E.message)
+    assert(cyc_val["name"].str == "a")
+    assert(cyc_val["next"]["name"].str == "b")
+    assert(cyc_val["next"]["next"].is_nil)
+}

@@ -1,0 +1,492 @@
+use valk.json
+use valk.time
+
+@ignore_access
+
+/// Converts any supported Valk value into a MessagePack `Value`.
+///
+/// Supports primitives, strings, `Binary`, `Ext`, `Timestamp`, `time.DateTime`, `json.Value`,
+/// nullables, containers (`Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`), enums,
+/// structs, and classes (honoring `$tag(msgpack: ...)` and `$tag(omitempty)`).
++ fn from[T](data: T) Value {
+    let encoded = encode(data)
+    return decode(encoded) !? Value.nil()
+}
+
+fn msgpack_is_empty[T](data: T) bool {
+    if !isset(data) : return true
+
+    #if T.$nonnull.$is_type_of(Value)
+    if data.is_nil : return true
+    if data.is_bool : return !data.bool
+    if data.is_int : return data.int == 0
+    if data.is_uint : return data.uint == 0
+    if data.is_float : return data.float == 0.0
+    if data.is_str : return data.str.bytes == 0
+    if data.is_bin : return data.bin.bytes == 0
+    if data.is_array : return data.array.length == 0
+    if data.is_map : return data.entries.length == 0
+    return false
+    #elif T.$nonnull.$is_type_of(String)
+    return data.bytes == 0
+    #elif T.$nonnull.$is_type_of(Binary)
+    return data.data.bytes == 0
+    #elif T.$has_method(is_msgpack_empty)
+    return data.is_msgpack_empty()
+    #elif T.$is_bool
+    return !data
+    #elif T.$is_integer
+    #if T.$is_signed
+    return data.to(i64) == 0
+    #else
+    return data.to(u64) == 0
+    #end
+    #elif T.$is_float
+    return data == 0.0
+    #else
+    return false
+    #end
+}
+
+fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    if !isset(data) {
+        write_nil(output)
+        return
+    }
+
+    #if T.$nonnull.$is_type_of(Value)
+    write_value(data, output, depth, stack)
+    #elif T.$nonnull.$is_type_of(Array[Value])
+    write_value(Value.from_array(data), output, depth, stack)
+    #elif T.$nonnull.$is_type_of(Map[Value])
+    write_value(Value.from_map(data), output, depth, stack)
+    #elif T.$nonnull.$is_type_of(String)
+    write_str(output, data)
+    #elif T.$nonnull.$is_type_of(Binary)
+    write_bin(output, data.data)
+    #elif T.$nonnull.$is_type_of(Ext)
+    write_ext(output, data.type, data.data)
+    #elif T.$nonnull.$is_type_of(Timestamp)
+    write_timestamp(output, data)
+    #elif T.$nonnull.$is_type_of(time.DateTime)
+    write_timestamp(output, Timestamp.from_datetime(data))
+    #elif T.$nonnull.$is_type_of(json.Value)
+    write_json_value(data, output, depth)
+    #elif T.$has_method(write_msgpack)
+    data.write_msgpack(output)
+    #elif T.$has_method(to_msgpack)
+    write_value(data.to_msgpack(), output, depth, stack)
+    #elif T.$has_method(write_msgpack_auto)
+    data.write_msgpack_auto(output, depth, stack)
+    #elif T.$has_method(to_json_string)
+    write_str(output, data.to_json_string())
+    #elif T.$has_method(to_json_value)
+    write_json_value(data.to_json_value(), output, depth)
+    #elif T.$is_bool
+    write_bool(output, data)
+    #elif T.$is_integer
+    #if T.$is_signed
+    write_int(output, data.to(i64))
+    #else
+    write_uint(output, data.to(u64))
+    #end
+    #elif T.$is_float
+    #if size_of(T) == 4
+    write_f32(output, data.to(f32))
+    #else
+    write_f64(output, data.to(f64))
+    #end
+    #elif !T.$nonnull.$is_structural
+    write_nil(output)
+    #else
+    if depth >= MAX_DEPTH {
+        write_nil(output)
+        return
+    }
+
+    #if T.$is_pointer
+    let node = pointer_identity(data)
+    if stack.contains(node) {
+        write_nil(output)
+        return
+    }
+    stack.append(node)
+    #end
+
+    // Pass 1: count fields to write for the exact map header length
+    let count: uint = 0
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) : count++
+    #else
+    count++
+    #end
+    #end
+    #end
+
+    write_map_header(output, count)
+
+    // Pass 2: write key/value pairs
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) {
+        write_str(output, prop.$tag("msgpack", prop.name))
+        write_typed(prop, output, depth + 1, stack)
+    }
+    #else
+    write_str(output, prop.$tag("msgpack", prop.name))
+    write_typed(prop, output, depth + 1, stack)
+    #end
+    #end
+    #end
+
+    #if T.$is_pointer
+    stack.pop_last() _
+    #end
+    #end
+}
+
+fn write_json_value(val: json.Value, output: ByteBuffer, depth: uint) {
+    if depth >= MAX_DEPTH {
+        write_nil(output)
+        return
+    }
+    match val {
+        null => write_nil(output)
+        bool as b => write_bool(output, b)
+        int as n => write_int(output, n.to(i64))
+        float as f => write_f64(output, f.to(f64))
+        String as s => write_str(output, s)
+        Array[json.Value] as arr => {
+            write_array_header(output, arr.length)
+            each arr as item {
+                write_json_value(item, output, depth + 1)
+            }
+        }
+        Map[json.Value] as obj => {
+            write_map_header(output, obj.length)
+            each obj as item, key {
+                write_str(output, key)
+                write_json_value(item, output, depth + 1)
+            }
+        }
+    }
+}
+
+fn value_to_json(val: Value) json.Value {
+    match val.kind {
+        Kind.nil => return null
+        Kind.bool => return val.bool
+        Kind.int => return val.int.to(int)
+        Kind.uint => {
+            let u = val.uint
+            if u <= int.$max.to(u64) : return u.to(int)
+            return u.to(float)
+        }
+        Kind.float => return val.float.to(float)
+        Kind.str => return val.str
+        Kind.bin => return val.bin
+        Kind.ext => return val.ext.data
+        Kind.array => {
+            let out = Array[json.Value]{}
+            each val.array as item : out.append(value_to_json(item))
+            return out
+        }
+        Kind.map => {
+            let out = Map[json.Value]{}
+            each val.entries as entry {
+                if entry.key.is_str {
+                    out.set(entry.key.str, value_to_json(entry.value))
+                }
+            }
+            return out
+        }
+    }
+}
+
+extend Value {
+    /// Converts this MessagePack `Value` into a strongly typed Valk value `T`.
+    ///
+    /// Supports primitives, strings, `Binary`, `Ext`, `Timestamp`, `time.DateTime`,
+    /// `json.Value`, nullable types, enums, containers (`Array`, `HashMap`, `FlatMap`,
+    /// `HashSet`, `Deque`), structs, and classes.
+    ///
+    /// Field tags on classes and structs control mapping:
+    /// - `$tag(msgpack: "name")` / `` `msgpack: "name"` `` renames the map key.
+    /// - `$tag(msgpack: "-")` skips decoding and uses the field's default value.
+    /// - `$tag(omitempty)` allows missing or `nil` keys when the field has a default value.
+    ///
+    /// Types implementing `static fn from_msgpack(value: Value) SELF !Error` use that hook.
+    + fn to_type[T]() T !Error {
+        #if T.$is_nullable
+        if this.is_nil : return null
+        #end
+
+        #if T.$nonnull.$is_type_of(Value)
+        return this
+        #elif T.$nonnull.$is_type_of(Array[Value])
+        return this.array_value() !>
+        #elif T.$nonnull.$is_type_of(Map[Value])
+        return this.map_value() !>
+        #elif T.$nonnull.$is_type_of(String)
+        return this.str_value() !>
+        #elif T.$nonnull.$is_type_of(Binary)
+        return Binary.from_string(this.bin_value() !>)
+        #elif T.$nonnull.$is_type_of(Ext)
+        return this.ext_value() !>
+        #elif T.$nonnull.$is_type_of(Timestamp)
+        return this.timestamp_value() !>
+        #elif T.$nonnull.$is_type_of(time.DateTime)
+        let ts = this.timestamp_value() !>
+        return ts.to_datetime() !>
+        #elif T.$nonnull.$is_type_of(json.Value)
+        return value_to_json(this)
+        #elif T.$nonnull.$is_enum && T.$is_integer
+        let number = this.int_value() !>
+        each T.$nonnull.items() as item {
+            if item.to(i64) == number : return item
+        }
+        throw .type_mismatch { message: "Integer does not match any enum variant" }
+        #elif T.$is_integer
+        #if T.$is_signed
+        let number = this.int_value() !>
+        if !signed_fits[T](number) {
+            throw .type_mismatch { message: "Integer out of range for target signed type" }
+        }
+        return number.to(T)
+        #else
+        let number = this.uint_value() !>
+        if !unsigned_fits[T](number) {
+            throw .type_mismatch { message: "Integer out of range for target unsigned type" }
+        }
+        return number.to(T)
+        #end
+        #elif T.$is_float
+        #if size_of(T) == 4
+        return this.float32_value() !>
+        #else
+        return this.float_value() !>
+        #end
+        #elif T.$is_bool
+        return this.bool_value() !>
+        #elif T.$has_method(from_msgpack)
+        return T.from_msgpack(this) !>
+        #elif T.$has_method(from_msgpack_auto)
+        return T.from_msgpack_auto[Value](this) !>
+        #elif !T.$is_structural
+        #print T
+        #error "Cannot convert a MessagePack value to this type"
+        #else
+        let source = this.map_value() !>
+        let result = T.$nonnull {
+            #loop properties T as prop
+            prop: <{
+                #if prop.$tag("msgpack") == "-"
+                #if prop.$has_default_value
+                return prop.$default_value
+                #else
+                #error "Skipped MessagePack property has no default value"
+                #end
+                #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+                let field = source.get(prop.$tag("msgpack", prop.name)) ! return prop.$default_value
+                if field.is_nil : return prop.$default_value
+                return field.to_type[prop]() !>
+                #else
+                let key = prop.$tag("msgpack", prop.name)
+                let field = source.get(key) ! throw .missing_field { message: "Missing required field '" + key + "'" }
+                return field.to_type[prop]() !>
+                #end
+            }
+            #end
+        }
+        return result
+        #end
+    }
+}
+
+fn signed_fits[T](value: i64) bool {
+    if size_of(T) == 1 : return value >= -128 && value <= 127
+    if size_of(T) == 2 : return value >= -32768 && value <= 32767
+    if size_of(T) == 4 : return value >= -2147483648 && value <= 2147483647
+    return true
+}
+
+fn unsigned_fits[T](value: u64) bool {
+    if size_of(T) == 1 : return value <= 255
+    if size_of(T) == 2 : return value <= 65535
+    if size_of(T) == 4 : return value <= 4294967295
+    return true
+}
+
+extend Array[MP_ARRAY_ITEM] {
+    -+ fn is_msgpack_empty() bool {
+        return this.length == 0
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH {
+            write_nil(output)
+            return
+        }
+        let node = pointer_identity(this)
+        if stack.contains(node) {
+            write_nil(output)
+            return
+        }
+        stack.append(node)
+        write_array_header(output, this.length)
+        each this into item {
+            write_typed(item, output, depth + 1, stack)
+        }
+        stack.pop_last() _
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        let items = value.array_value() !>
+        let result = SELF.new(items.length)
+        each items as item {
+            result.append(item.to_type[MP_ARRAY_ITEM]() !>)
+        }
+        return result
+    }
+}
+
+extend HashMap[MP_MAP_KEY, MP_MAP_VALUE] {
+    -+ fn is_msgpack_empty() bool {
+        return this.length == 0
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH {
+            write_nil(output)
+            return
+        }
+        let node = pointer_identity(this)
+        if stack.contains(node) {
+            write_nil(output)
+            return
+        }
+        stack.append(node)
+        write_map_header(output, this.length)
+        each this as item, key {
+            write_typed(key, output, depth + 1, stack)
+            write_typed(item, output, depth + 1, stack)
+        }
+        stack.pop_last() _
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        let entries = value.entries_value() !>
+        let result = SELF.new()
+        each entries as entry {
+            let k = entry.key.to_type[MP_MAP_KEY]() !>
+            let v = entry.value.to_type[MP_MAP_VALUE]() !>
+            result.set(k, v)
+        }
+        return result
+    }
+}
+
+extend FlatMap[MP_FLAT_KEY, MP_FLAT_VALUE] {
+    -+ fn is_msgpack_empty() bool {
+        return this.length == 0
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH {
+            write_nil(output)
+            return
+        }
+        let node = pointer_identity(this)
+        if stack.contains(node) {
+            write_nil(output)
+            return
+        }
+        stack.append(node)
+        write_map_header(output, this.length)
+        each this as item, key {
+            write_typed(key, output, depth + 1, stack)
+            write_typed(item, output, depth + 1, stack)
+        }
+        stack.pop_last() _
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        let entries = value.entries_value() !>
+        let result = SELF.new()
+        each entries as entry {
+            let k = entry.key.to_type[MP_FLAT_KEY]() !>
+            let v = entry.value.to_type[MP_FLAT_VALUE]() !>
+            result.set(k, v)
+        }
+        return result
+    }
+}
+
+extend HashSet[MP_SET_ITEM] {
+    -+ fn is_msgpack_empty() bool {
+        return this.length == 0
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH {
+            write_nil(output)
+            return
+        }
+        let node = pointer_identity(this)
+        if stack.contains(node) {
+            write_nil(output)
+            return
+        }
+        stack.append(node)
+        write_array_header(output, this.length)
+        each this as item {
+            write_typed(item, output, depth + 1, stack)
+        }
+        stack.pop_last() _
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        let items = value.array_value() !>
+        let result = SELF.new()
+        each items as item {
+            result.add(item.to_type[MP_SET_ITEM]() !>)
+        }
+        return result
+    }
+}
+
+extend Deque[MP_DEQUE_ITEM] {
+    -+ fn is_msgpack_empty() bool {
+        return this.length == 0
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+        if depth >= MAX_DEPTH {
+            write_nil(output)
+            return
+        }
+        let node = pointer_identity(this)
+        if stack.contains(node) {
+            write_nil(output)
+            return
+        }
+        stack.append(node)
+        write_array_header(output, this.length)
+        each this as item {
+            write_typed(item, output, depth + 1, stack)
+        }
+        stack.pop_last() _
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        let items = value.array_value() !>
+        let result = SELF.new()
+        each items as item {
+            result.push_back(item.to_type[MP_DEQUE_ITEM]() !>)
+        }
+        return result
+    }
+}

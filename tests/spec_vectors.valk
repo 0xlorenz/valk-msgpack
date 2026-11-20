@@ -1,0 +1,58 @@
+use msgpack
+
+test "Cross-check official MessagePack spec wire vectors" {
+    // Nested containers: [[], {}, [nil, true, false]]
+    let v1 = msgpack.Value.from_array(Array[msgpack.Value]{
+        msgpack.Value.from_array()
+        msgpack.Value.from_entries()
+        msgpack.Value.from_array(Array[msgpack.Value]{
+            msgpack.Value.nil()
+            msgpack.Value.from_bool(true)
+            msgpack.Value.from_bool(false)
+        })
+    })
+    let enc1 = v1.encode()
+    assert(to_hex(enc1) == "93908093c0c3c2")
+    assert((msgpack.decode(enc1) ! panic(E.message)) == v1)
+
+    // Negative integer sequence
+    let negs = Array[i64]{ -32, -33, -128, -129, -32768, -32769 }
+    assert(to_hex(msgpack.encode(negs)) == "96e0d0dfd080d1ff7fd18000d2ffff7fff")
+
+    // Positive integer sequence
+    let pos = Array[i64]{ 0, 127, 128, 255, 256, 65535, 65536 }
+    assert(to_hex(msgpack.encode(pos)) == "97007fcc80ccffcd0100cdffffce00010000")
+
+    // IEEE 754 negative float64 (-1.5) and float32 (-0.5)
+    let f64_neg: f64 = -1.5
+    assert(to_hex(msgpack.encode(f64_neg)) == "cbbff8000000000000")
+    assert((msgpack.decode_to[f64](from_hex("cbbff8000000000000")) ! panic(E.message)) == -1.5)
+
+    let f32_neg: f32 = -0.5
+    assert(to_hex(msgpack.encode(f32_neg)) == "cabf000000")
+    assert((msgpack.decode_to[f32](from_hex("cabf000000")) ! panic(E.message)) == -0.5)
+
+    // Timestamp 32: 2020-01-01T00:00:00Z (1577836800 = 0x5e0be100)
+    let ts32 = msgpack.Timestamp.new(1577836800, 0) ! panic(E.message)
+    assert(to_hex(msgpack.encode(ts32)) == "d6ff5e0be100")
+    assert((msgpack.decode_to[msgpack.Timestamp](from_hex("d6ff5e0be100")) ! panic(E.message)) == ts32)
+
+    // Timestamp 64: 2020-01-01T00:00:00.500000000Z
+    let ts64 = msgpack.Timestamp.new(1577836800, 500_000_000) ! panic(E.message)
+    assert(to_hex(msgpack.encode(ts64)) == "d7ff773594005e0be100")
+    assert((msgpack.decode_to[msgpack.Timestamp](from_hex("d7ff773594005e0be100")) ! panic(E.message)) == ts64)
+
+    // Timestamp 96: 1969-12-31T23:59:59.999999999Z
+    let ts96 = msgpack.Timestamp.new(-1, 999_999_999) ! panic(E.message)
+    assert(to_hex(msgpack.encode(ts96)) == "c70cff3b9ac9ffffffffffffffffff")
+    assert((msgpack.decode_to[msgpack.Timestamp](from_hex("c70cff3b9ac9ffffffffffffffffff")) ! panic(E.message)) == ts96)
+
+    // UTF-8 Japanese key & value
+    let jp = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_str("日本語"), msgpack.Value.from_str("テスト"))
+    })
+    assert(to_hex(jp.encode()) == "81a9e697a5e69cace8aa9ea9e38386e382b9e38388")
+    let jp_buf = ByteBuffer.new()
+    let written = jp.encode_into(jp_buf) ! panic("write failed")
+    assert(written == 21 && to_hex(jp_buf.to_string()) == "81a9e697a5e69cace8aa9ea9e38386e382b9e38388")
+}

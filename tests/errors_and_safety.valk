@@ -1,0 +1,213 @@
+use msgpack
+
+test "Empty input, invalid 0xc1, and trailing bytes" {
+    // Empty input -> .truncated
+    let empty_err = false
+    msgpack.decode("") ! {
+        assert(E == .truncated && E.offset == 0)
+        empty_err = true
+    }
+    assert(empty_err)
+
+    // Reserved 0xc1 -> .invalid_format
+    let c1_err = false
+    msgpack.decode(from_hex("c1")) ! {
+        assert(E == .invalid_format && E.offset == 0)
+        c1_err = true
+    }
+    assert(c1_err)
+
+    // 0xc1 nested inside array reports offset 2
+    let nested_c1 = false
+    msgpack.decode(from_hex("9201c1")) ! {
+        assert(E == .invalid_format && E.offset == 2)
+        nested_c1 = true
+    }
+    assert(nested_c1)
+
+    // Trailing bytes -> .trailing_data
+    let trailing_err = false
+    msgpack.decode(from_hex("0102")) ! {
+        assert(E == .trailing_data && E.offset == 1)
+        trailing_err = true
+    }
+    assert(trailing_err)
+}
+
+test "Truncated headers and payloads never panic" {
+    let cases = Array[String]{
+        "a5616263",           // fixstr len 5, only 3 bytes
+        "c4",                 // bin8 missing len
+        "c4040102",           // bin8 len 4, only 2 bytes
+        "c500",               // bin16 missing len byte
+        "c500040102",         // bin16 len 4, only 2 bytes
+        "c6000001",           // bin32 truncated len
+        "c6000000050102",     // bin32 len 5, only 2 bytes
+        "c7",                 // ext8 missing len
+        "c702",               // ext8 missing type
+        "c70201aa",           // ext8 len 2, only 1 byte
+        "c800",               // ext16 truncated len
+        "c9000000",           // ext32 truncated len
+        "ca3f8000",           // float32 only 3 bytes
+        "cb3ff00000000000",   // float64 only 7 bytes
+        "cc",                 // uint8 missing byte
+        "cd01",               // uint16 only 1 byte
+        "ce000102",           // uint32 only 3 bytes
+        "cf00010203040506",   // uint64 only 7 bytes
+        "d0",                 // int8 missing byte
+        "d101",               // int16 only 1 byte
+        "d2000102",           // int32 only 3 bytes
+        "d300010203040506",   // int64 only 7 bytes
+        "d4",                 // fixext1 missing type
+        "d401",               // fixext1 missing data
+        "d501aa",             // fixext2 only 1 data byte
+        "d601aabbcc",         // fixext4 only 3 data bytes
+        "d70101020304050607", // fixext8 only 7 data bytes
+        "d80101020304",       // fixext16 only 4 data bytes
+        "d9",                 // str8 missing len
+        "d9056162",           // str8 len 5, only 2 bytes
+        "da00",               // str16 truncated len
+        "db000001",           // str32 truncated len
+        "9201",               // fixarray len 2, only 1 item
+        "dc00",               // array16 truncated len
+        "dc00030102",         // array16 len 3, only 2 items
+        "dd000001",           // array32 truncated len
+        "82a16101a162",       // fixmap len 2, missing 2nd value
+        "de00",               // map16 truncated len
+        "df000001",           // map32 truncated len
+    }
+
+    each cases as hex_case {
+        let got_truncated = false
+        msgpack.decode(from_hex(hex_case)) ! {
+            assert(E == .truncated)
+            got_truncated = true
+        }
+        assert(got_truncated)
+    }
+}
+
+test "Malicious huge length headers fail fast without OOM" {
+    let hostile = Array[String]{
+        "dbffffffff",         // str32 claiming 4 GiB
+        "c6ffffffff",         // bin32 claiming 4 GiB
+        "c9ffffffff01",       // ext32 claiming 4 GiB
+        "ddffffffff",         // array32 claiming 4 billion items
+        "dfffffffff",         // map32 claiming 4 billion pairs
+        "dcffff0102",         // array16 claiming 65535 items with 2 bytes left
+        "deffff01020304",     // map16 claiming 65535 pairs with 4 bytes left
+    }
+
+    each hostile as hex_case {
+        let got_truncated = false
+        msgpack.decode(from_hex(hex_case)) ! {
+            assert(E == .truncated)
+            got_truncated = true
+        }
+        assert(got_truncated)
+    }
+}
+
+test "Recursion depth limit (MAX_DEPTH = 128)" {
+    // 128 nested single-element arrays wrapping integer 1 -> succeeds
+    let buf128 = ByteBuffer.new(129)
+    let i: uint = 0
+    while i < msgpack.MAX_DEPTH {
+        buf128.write_byte(0x91) // fixarray(1)
+        i++
+    }
+    buf128.write_byte(0x01)
+    let v128 = msgpack.decode(buf128) ! panic(E.message)
+    assert(v128.is_array && v128.length == 1)
+
+    // 129 nested arrays -> throws .depth_limit
+    let buf129 = ByteBuffer.new(130)
+    i = 0
+    while i < msgpack.MAX_DEPTH + 1 {
+        buf129.write_byte(0x91)
+        i++
+    }
+    buf129.write_byte(0x01)
+    let hit_array_limit = false
+    msgpack.decode(buf129) ! {
+        assert(E == .depth_limit && E.offset == msgpack.MAX_DEPTH)
+        hit_array_limit = true
+    }
+    assert(hit_array_limit)
+
+    // 129 nested maps -> throws .depth_limit
+    let mbuf = ByteBuffer.new(260)
+    i = 0
+    while i < msgpack.MAX_DEPTH + 1 {
+        mbuf.write_byte(0x81) // fixmap(1)
+        mbuf.write_byte(0x00) // key: 0
+        i++
+    }
+    mbuf.write_byte(0x01)
+    let hit_map_limit = false
+    msgpack.decode(mbuf) ! {
+        assert(E == .depth_limit)
+        hit_map_limit = true
+    }
+    assert(hit_map_limit)
+
+    // Custom max_depth = 3
+    let custom_ok = msgpack.decode(from_hex("91919101"), 3) ! panic(E.message)
+    assert(custom_ok[0][0][0].int == 1)
+    let custom_fail = false
+    msgpack.decode(from_hex("9191919101"), 3) ! {
+        assert(E == .depth_limit)
+        custom_fail = true
+    }
+    assert(custom_fail)
+}
+
+test "Value accessors, type_mismatch checks, and equality" {
+    let v_int = msgpack.Value.from_int(-5)
+    let v_uint = msgpack.Value.from_uint(5)
+    let v_pos = msgpack.Value.from_int(5)
+    assert(v_pos == v_uint)
+    assert(v_int != v_uint)
+    assert(v_int.is_integer && v_uint.is_integer && v_int.is_number)
+    assert(v_int.kind_name() == "int" && v_uint.kind_name() == "uint")
+
+    // Negative int -> uint_value throws .type_mismatch
+    let neg_uint_err = false
+    v_int.uint_value() ! {
+        assert(E == .type_mismatch)
+        neg_uint_err = true
+    }
+    assert(neg_uint_err)
+
+    // u64.$max -> int_value throws .type_mismatch
+    let big_uint = msgpack.Value.from_uint(u64.$max)
+    let big_int_err = false
+    big_uint.int_value() ! {
+        assert(E == .type_mismatch)
+        big_int_err = true
+    }
+    assert(big_int_err)
+
+    // f64 too large for f32 -> float32_value throws .type_mismatch
+    let huge_f64 = msgpack.Value.from_f64(1e300)
+    let f32_err = false
+    huge_f64.float32_value() ! {
+        assert(E == .type_mismatch)
+        f32_err = true
+    }
+    assert(f32_err)
+
+    // Indexing missing keys returns Value.nil()
+    let m = msgpack.Value.from_map(Map[msgpack.Value]{ "a" => msgpack.Value.from_int(1) })
+    assert(m.has("a") && !m.has("b"))
+    assert(m["a"].int == 1)
+    assert(m["missing"].is_nil)
+
+    // Cyclic Value array does not stack overflow on encode
+    let cyc = Array[msgpack.Value]{}
+    let cyc_val = msgpack.Value.from_array(cyc)
+    cyc.append(cyc_val)
+    let cyc_encoded = msgpack.encode(cyc_val)
+    let cyc_decoded = msgpack.decode(cyc_encoded) ! panic(E.message)
+    assert(cyc_decoded.is_array && cyc_decoded[0].is_nil)
+}

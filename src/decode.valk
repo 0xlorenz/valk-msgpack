@@ -1,0 +1,389 @@
+/// Decodes a single MessagePack value from `data`.
+///
+/// Throws `.truncated` when input is incomplete, `.invalid_format` on `0xc1`,
+/// `.depth_limit` when containers exceed `max_depth`, and `.trailing_data` when
+/// extra bytes remain after the decoded value.
++ fn decode(data: local &[u8], max_depth: uint (MAX_DEPTH)) Value !Error {
+    let pos: uint = 0
+    let val = decode_next(data, &pos, 0, max_depth) !>
+    if pos < data.length {
+        throw .trailing_data {
+            message: "Unexpected trailing bytes after MessagePack value"
+            offset: pos
+        }
+    }
+    return val
+}
+
+/// Decodes all concatenated MessagePack values from `data` until the end of input.
+///
+/// Returns an empty array for empty input. Throws on any truncated or malformed value.
++ fn decode_all(data: local &[u8], max_depth: uint (MAX_DEPTH)) Array[Value] !Error {
+    let pos: uint = 0
+    let values = Array[Value]{}
+    while pos < data.length {
+        let val = decode_next(data, &pos, 0, max_depth) !>
+        values.append(val)
+    }
+    return values
+}
+
+/// Decodes a single MessagePack value from `data` and converts it directly to `T`.
+///
+/// Throws `.trailing_data` if unread bytes remain after the value, `.missing_field` if
+/// a required class/struct field is absent, or `.type_mismatch` if types do not match.
++ fn decode_to[T](data: local &[u8], max_depth: uint (MAX_DEPTH)) T !Error {
+    let val = decode(data, max_depth) !>
+    return val.to_type[T]() !>
+}
+
+/// Stateful streaming MessagePack decoder over a byte slice (`String`, `ByteBuffer`, or `&[u8]`).
+///
+/// Advances `pos` after each decoded object so multiple concatenated objects can be read
+/// one by one.
++ class Decoder {
+    /// Source byte view.
+    + source: &[u8]
+    /// Current byte offset in `source`.
+    + pos: uint (0)
+    /// Maximum allowed container nesting depth.
+    + max_depth: uint (MAX_DEPTH)
+
+    /// Creates a new decoder positioned at byte 0 of `source`.
+    + static fn new(source: &[u8], max_depth: uint (MAX_DEPTH)) Decoder {
+        return Decoder {
+            source: source
+            pos: 0
+            max_depth: max_depth
+        }
+    }
+
+    /// Returns the number of unread bytes remaining.
+    + get remaining: uint {
+        return this.pos >= this.source.length ? 0 : this.source.length - this.pos
+    }
+
+    /// Returns true when all bytes have been consumed.
+    + get is_eof: bool {
+        return this.pos >= this.source.length
+    }
+
+    /// Resets the cursor back to byte 0.
+    + fn reset() {
+        this.pos = 0
+    }
+
+    /// Decodes the next MessagePack value from the stream and advances `pos`.
+    + fn decode() Value !Error {
+        let p = this.pos
+        let val = decode_next(this.source, &p, 0, this.max_depth) !>
+        this.pos = p
+        return val
+    }
+
+    /// Decodes the next MessagePack value from the stream, converts it to `T`, and advances `pos`.
+    + fn decode_to[T]() T !Error {
+        let val = this.decode() !>
+        return val.to_type[T]() !>
+    }
+
+    /// Decodes all remaining MessagePack values from the current position until EOF.
+    + fn decode_all() Array[Value] !Error {
+        let out = Array[Value]{}
+        while !this.is_eof {
+            out.append(this.decode() !>)
+        }
+        return out
+    }
+}
+
+fn decode_next(data: local &[u8], pos: local mut &uint, depth: uint, max_depth: uint) Value !Error {
+    let start = pos[0]
+    let tag = read_u8(data, pos) !>
+
+    // Positive fixint: 0x00 .. 0x7f
+    if tag <= 0x7f {
+        return Value.from_int(tag.to(i64))
+    }
+    // Negative fixint: 0xe0 .. 0xff
+    if tag >= 0xe0 {
+        return Value.from_int(tag.to(i8).to(i64))
+    }
+    // Fixmap: 0x80 .. 0x8f
+    if tag <= 0x8f {
+        return decode_map(data, pos, (tag & 0x0f).to(uint), depth, max_depth, start) !>
+    }
+    // Fixarray: 0x90 .. 0x9f
+    if tag <= 0x9f {
+        return decode_array(data, pos, (tag & 0x0f).to(uint), depth, max_depth, start) !>
+    }
+    // Fixstr: 0xa0 .. 0xbf
+    if tag <= 0xbf {
+        let len = (tag & 0x1f).to(uint)
+        return Value.from_str(read_string_bytes(data, pos, len) !>)
+    }
+
+    if tag == 0xc0 : return Value.nil()
+    if tag == 0xc1 {
+        throw .invalid_format {
+            message: "Invalid MessagePack format byte 0xc1"
+            offset: start
+        }
+    }
+    if tag == 0xc2 : return Value.from_bool(false)
+    if tag == 0xc3 : return Value.from_bool(true)
+
+    // bin 8 / 16 / 32
+    if tag == 0xc4 {
+        let len = read_u8(data, pos) !>
+        return Value.from_bin_string(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+    if tag == 0xc5 {
+        let len = read_u16_be(data, pos) !>
+        return Value.from_bin_string(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+    if tag == 0xc6 {
+        let len = read_u32_be(data, pos) !>
+        return Value.from_bin_string(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+
+    // ext 8 / 16 / 32
+    if tag == 0xc7 {
+        let len = read_u8(data, pos) !>
+        return decode_ext(data, pos, len.to(uint)) !>
+    }
+    if tag == 0xc8 {
+        let len = read_u16_be(data, pos) !>
+        return decode_ext(data, pos, len.to(uint)) !>
+    }
+    if tag == 0xc9 {
+        let len = read_u32_be(data, pos) !>
+        return decode_ext(data, pos, len.to(uint)) !>
+    }
+
+    // float 32 / 64
+    if tag == 0xca {
+        let bits = read_u32_be(data, pos) !>
+        return Value.from_f32(f32_from_bits(bits))
+    }
+    if tag == 0xcb {
+        let bits = read_u64_be(data, pos) !>
+        return Value.from_f64(f64_from_bits(bits))
+    }
+
+    // uint 8 / 16 / 32 / 64
+    if tag == 0xcc {
+        let v = read_u8(data, pos) !>
+        return Value.from_int(v.to(i64))
+    }
+    if tag == 0xcd {
+        let v = read_u16_be(data, pos) !>
+        return Value.from_int(v.to(i64))
+    }
+    if tag == 0xce {
+        let v = read_u32_be(data, pos) !>
+        return Value.from_int(v.to(i64))
+    }
+    if tag == 0xcf {
+        let v = read_u64_be(data, pos) !>
+        if v <= i64.$max.to(u64) : return Value.from_int(v.to(i64))
+        return Value.from_uint(v)
+    }
+
+    // int 8 / 16 / 32 / 64
+    if tag == 0xd0 {
+        let v = read_u8(data, pos) !>
+        return Value.from_int(v.to(i8).to(i64))
+    }
+    if tag == 0xd1 {
+        let v = read_u16_be(data, pos) !>
+        return Value.from_int(v.to(i16).to(i64))
+    }
+    if tag == 0xd2 {
+        let v = read_u32_be(data, pos) !>
+        return Value.from_int(v.to(i32).to(i64))
+    }
+    if tag == 0xd3 {
+        let v = read_u64_be(data, pos) !>
+        return Value.from_int(v.to(i64))
+    }
+
+    // fixext 1 / 2 / 4 / 8 / 16
+    if tag == 0xd4 : return decode_ext(data, pos, 1) !>
+    if tag == 0xd5 : return decode_ext(data, pos, 2) !>
+    if tag == 0xd6 : return decode_ext(data, pos, 4) !>
+    if tag == 0xd7 : return decode_ext(data, pos, 8) !>
+    if tag == 0xd8 : return decode_ext(data, pos, 16) !>
+
+    // str 8 / 16 / 32
+    if tag == 0xd9 {
+        let len = read_u8(data, pos) !>
+        return Value.from_str(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+    if tag == 0xda {
+        let len = read_u16_be(data, pos) !>
+        return Value.from_str(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+    if tag == 0xdb {
+        let len = read_u32_be(data, pos) !>
+        return Value.from_str(read_string_bytes(data, pos, len.to(uint)) !>)
+    }
+
+    // array 16 / 32
+    if tag == 0xdc {
+        let count = read_u16_be(data, pos) !>
+        return decode_array(data, pos, count.to(uint), depth, max_depth, start) !>
+    }
+    if tag == 0xdd {
+        let count = read_u32_be(data, pos) !>
+        return decode_array(data, pos, count.to(uint), depth, max_depth, start) !>
+    }
+
+    // map 16 / 32
+    if tag == 0xde {
+        let count = read_u16_be(data, pos) !>
+        return decode_map(data, pos, count.to(uint), depth, max_depth, start) !>
+    }
+    if tag == 0xdf {
+        let count = read_u32_be(data, pos) !>
+        return decode_map(data, pos, count.to(uint), depth, max_depth, start) !>
+    }
+
+    throw .invalid_format {
+        message: "Unknown MessagePack format byte"
+        offset: start
+    }
+}
+
+fn decode_array(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, max_depth: uint, start: uint) Value !Error {
+    if depth >= max_depth {
+        throw .depth_limit {
+            message: "Maximum container nesting depth exceeded"
+            offset: start
+        }
+    }
+    // Every element consumes at least 1 byte
+    let remain = data.length - pos[0]
+    if count > remain {
+        throw .truncated {
+            message: "Unexpected end of input while decoding array"
+            offset: pos[0]
+        }
+    }
+    let items = Array[Value].new(count)
+    let i: uint = 0
+    while i < count {
+        items.append(decode_next(data, pos, depth + 1, max_depth) !>)
+        i++
+    }
+    return Value.from_array(items)
+}
+
+fn decode_map(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, max_depth: uint, start: uint) Value !Error {
+    if depth >= max_depth {
+        throw .depth_limit {
+            message: "Maximum container nesting depth exceeded"
+            offset: start
+        }
+    }
+    // Every map entry consumes at least 2 bytes (key + value)
+    let remain = data.length - pos[0]
+    if count > remain / 2 {
+        throw .truncated {
+            message: "Unexpected end of input while decoding map"
+            offset: pos[0]
+        }
+    }
+    let entries = Array[MapEntry].new(count)
+    let i: uint = 0
+    while i < count {
+        let key = decode_next(data, pos, depth + 1, max_depth) !>
+        let val = decode_next(data, pos, depth + 1, max_depth) !>
+        entries.append(MapEntry { key: key, value: val })
+        i++
+    }
+    return Value.from_entries(entries)
+}
+
+fn decode_ext(data: local &[u8], pos: local mut &uint, len: uint) Value !Error {
+    let ext_type = (read_u8(data, pos) !>).to(i8)
+    let payload = read_string_bytes(data, pos, len) !>
+    return Value.from_ext_string(ext_type, payload)
+}
+
+fn read_u8(data: local &[u8], pos: local mut &uint) u8 !Error {
+    let p = pos[0]
+    if p >= data.length {
+        throw .truncated {
+            message: "Unexpected end of input"
+            offset: p
+        }
+    }
+    let b = data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }
+    pos[0] = p + 1
+    return b
+}
+
+fn read_u16_be(data: local &[u8], pos: local mut &uint) u16 !Error {
+    let p = pos[0]
+    if data.length - p < 2 {
+        throw .truncated {
+            message: "Unexpected end of input while reading 16-bit value"
+            offset: p
+        }
+    }
+    let b0 = (data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u16)
+    let b1 = (data.get(p + 1) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u16)
+    pos[0] = p + 2
+    return (b0 << 8) | b1
+}
+
+fn read_u32_be(data: local &[u8], pos: local mut &uint) u32 !Error {
+    let p = pos[0]
+    if data.length - p < 4 {
+        throw .truncated {
+            message: "Unexpected end of input while reading 32-bit value"
+            offset: p
+        }
+    }
+    let b0 = (data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
+    let b1 = (data.get(p + 1) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
+    let b2 = (data.get(p + 2) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
+    let b3 = (data.get(p + 3) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
+    pos[0] = p + 4
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn read_u64_be(data: local &[u8], pos: local mut &uint) u64 !Error {
+    let p = pos[0]
+    if data.length - p < 8 {
+        throw .truncated {
+            message: "Unexpected end of input while reading 64-bit value"
+            offset: p
+        }
+    }
+    let hi = (read_u32_be(data, pos) !>).to(u64)
+    let lo = (read_u32_be(data, pos) !>).to(u64)
+    return (hi << 32) | lo
+}
+
+fn read_string_bytes(data: local &[u8], pos: local mut &uint, len: uint) String !Error {
+    let p = pos[0]
+    if len > data.length - p {
+        throw .truncated {
+            message: "Unexpected end of input while reading payload bytes"
+            offset: p
+        }
+    }
+    let slice = data.view(p, len)
+    pos[0] = p + len
+    return slice.to_string()
+}
+
+fn f32_from_bits(bits: u32) f32 $inline {
+    return @ptrv(&bits, f32)
+}
+
+fn f64_from_bits(bits: u64) f64 $inline {
+    return @ptrv(&bits, f64)
+}

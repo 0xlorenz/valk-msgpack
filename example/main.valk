@@ -1,0 +1,54 @@
+use msgpack
+
+class User {
+    id: u64 $tag(msgpack: "user_id")
+    name: String `msgpack: "full_name"`
+    secret: String ("hidden") $tag(msgpack: "-")
+    bio: ?String (null) $tag(omitempty)
+    tags: Array[String] (.{}) $tag(omitempty)
+    avatar: msgpack.Binary (.from_string("")) $tag(omitempty)
+    created_at: msgpack.Timestamp
+}
+
+fn main() {
+    let ts = msgpack.Timestamp.new(1732114390, 500_000_000) ! panic(E.message)
+    let user = User {
+        id: 42
+        name: "Ada Lovelace"
+        secret: "never-encoded"
+        tags: Array[String]{ "math", "valk" }
+        avatar: msgpack.Binary.new("\x89PNG")
+        created_at: ts
+    }
+
+    // Encode a class directly into compact MessagePack bytes
+    let encoded = msgpack.encode(user)
+    println("Encoded size: " + encoded.bytes + " bytes")
+
+    // Decode straight back into User
+    let decoded = msgpack.decode_to[User](encoded) ! panic("%{E.message}")
+    println("User: #" + decoded.id + " " + decoded.name + " (secret=" + decoded.secret + ")")
+    println("Tags: " + decoded.tags.join(", "))
+    println("Created at: " + decoded.created_at.seconds + "." + decoded.created_at.nanoseconds)
+
+    // Inspect dynamically with Value
+    let val = msgpack.decode(encoded) ! panic("%{E.message}")
+    println("Dynamic user_id: " + val["user_id"].uint + ", has bio: " + val.has("bio"))
+
+    // Stream multiple objects into one buffer and read them back
+    let enc = msgpack.Encoder.new()
+    enc.encode("ping")
+    enc.encode(200)
+    enc.encode(Array[int]{ 1, 2, 3 })
+
+    let dec = msgpack.Decoder.new(enc.into_string())
+    while !dec.is_eof {
+        let item = dec.decode() ! panic("%{E.message}")
+        println("Stream item kind: " + item.kind_name())
+    }
+
+    // Malformed input throws a typed msgpack.Error
+    msgpack.decode("\xc1") ! {
+        println("Rejected invalid input: " + E.message + " (offset " + E.offset + ")")
+    }
+}

@@ -1,0 +1,366 @@
+use valk.io
+use valk.mem
+
+/// Encodes `value` into MessagePack bytes.
+///
+/// Accepts a `Value` or any supported Valk type: primitives, `String`, `Binary`, `Ext`,
+/// `Timestamp`, `time.DateTime`, nullable types, arrays, maps, sets, deques, enums,
+/// structs, and classes (with `$tag(msgpack: ...)` and `$tag(omitempty)` support).
++ fn encode[T](value: T) String {
+    let buf = ByteBuffer.new(128)
+    let stack = Array[uint]{}
+    write_typed(value, buf, 0, stack)
+    return buf.into_string()
+}
+
+/// Encodes `value` into MessagePack bytes and writes them to `out`, returning the byte count written.
+///
+/// When `out` is a `ByteBuffer`, bytes are appended directly without an extra copy.
++ fn encode_into[T](value: T, out: io.Writer) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            let stack = Array[uint]{}
+            write_typed(value, buf, 0, stack)
+            return buf.length - before
+        }
+        default => {
+            let buf = ByteBuffer.new(128)
+            let stack = Array[uint]{}
+            write_typed(value, buf, 0, stack)
+            return out.write(buf) !>
+        }
+    }
+}
+
+/// Streaming MessagePack encoder writing sequentially into a `ByteBuffer`.
+///
+/// Use `Encoder` to write multiple concatenated MessagePack objects or build custom
+/// wire payloads without constructing intermediate `Value` trees.
++ class Encoder {
+    /// Underlying output buffer.
+    + buffer: ByteBuffer
+
+    /// Creates a new encoder backed by a fresh `ByteBuffer`.
+    + static fn new(capacity: uint (128)) Encoder {
+        return Encoder { buffer: ByteBuffer.new(capacity) }
+    }
+
+    /// Creates an encoder that appends directly to an existing `ByteBuffer`.
+    + static fn to_buffer(buffer: ByteBuffer) Encoder {
+        return Encoder { buffer: buffer }
+    }
+
+    /// Encodes `value` and appends it to the stream.
+    + fn encode[T](value: T) {
+        let stack = Array[uint]{}
+        write_typed(value, this.buffer, 0, stack)
+    }
+
+    /// Writes a MessagePack `nil` (`0xc0`).
+    + fn write_nil() {
+        write_nil(this.buffer)
+    }
+
+    /// Writes a MessagePack boolean.
+    + fn write_bool(v: bool) {
+        write_bool(this.buffer, v)
+    }
+
+    /// Writes a signed 64-bit integer in shortest MessagePack form.
+    + fn write_int(v: i64) {
+        write_int(this.buffer, v)
+    }
+
+    /// Writes an unsigned 64-bit integer in shortest MessagePack form.
+    + fn write_uint(v: u64) {
+        write_uint(this.buffer, v)
+    }
+
+    /// Writes a 32-bit IEEE 754 float (`0xca`).
+    + fn write_f32(v: f32) {
+        write_f32(this.buffer, v)
+    }
+
+    /// Writes a 64-bit IEEE 754 float (`0xcb`).
+    + fn write_f64(v: f64) {
+        write_f64(this.buffer, v)
+    }
+
+    /// Writes a UTF-8 string (`fixstr` / `str 8` / `str 16` / `str 32`).
+    + fn write_str(v: local &[u8]) {
+        write_str(this.buffer, v)
+    }
+
+    /// Writes raw binary bytes (`bin 8` / `bin 16` / `bin 32`).
+    + fn write_bin(v: local &[u8]) {
+        write_bin(this.buffer, v)
+    }
+
+    /// Writes an array header for `count` upcoming elements (`fixarray` / `array 16` / `array 32`).
+    + fn write_array_header(count: uint) {
+        write_array_header(this.buffer, count)
+    }
+
+    /// Writes a map header for `count` upcoming key/value pairs (`fixmap` / `map 16` / `map 32`).
+    + fn write_map_header(count: uint) {
+        write_map_header(this.buffer, count)
+    }
+
+    /// Writes an extension value (`fixext 1/2/4/8/16` or `ext 8/16/32`).
+    + fn write_ext(ext_type: i8, data: local &[u8]) {
+        write_ext(this.buffer, ext_type, data)
+    }
+
+    /// Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
+    + fn write_timestamp(ts: Timestamp) {
+        write_timestamp(this.buffer, ts)
+    }
+
+    /// Returns the number of bytes written so far.
+    + get length: uint {
+        return this.buffer.length
+    }
+
+    /// Copies the encoded bytes into a new `String`.
+    + fn to_string() String {
+        return this.buffer.to_string()
+    }
+
+    /// Consumes the buffer and returns the encoded bytes as a `String` without copying.
+    + fn into_string() String {
+        return this.buffer.into_string()
+    }
+
+    /// Clears the underlying buffer for reuse.
+    + fn clear() {
+        this.buffer.clear()
+    }
+}
+
+fn write_nil(buf: ByteBuffer) $inline {
+    buf.write_byte(0xc0)
+}
+
+fn write_bool(buf: ByteBuffer, v: bool) $inline {
+    buf.write_byte(v ? 0xc3 : 0xc2)
+}
+
+fn write_uint(buf: ByteBuffer, v: u64) {
+    if v <= 0x7f {
+        buf.write_byte(v.to(u8))
+    } else if v <= 0xff {
+        buf.write_byte(0xcc)
+        buf.write_byte(v.to(u8))
+    } else if v <= 0xffff {
+        buf.write_byte(0xcd)
+        buf.write_u16_be(v.to(u16))
+    } else if v <= 0xffffffff {
+        buf.write_byte(0xce)
+        buf.write_u32_be(v.to(u32))
+    } else {
+        buf.write_byte(0xcf)
+        buf.write_u64_be(v)
+    }
+}
+
+fn write_int(buf: ByteBuffer, v: i64) {
+    if v >= 0 {
+        write_uint(buf, v.to(u64))
+        return
+    }
+    if v >= -32 {
+        buf.write_byte(v.to(i8).to(u8))
+    } else if v >= -128 {
+        buf.write_byte(0xd0)
+        buf.write_byte(v.to(i8).to(u8))
+    } else if v >= -32768 {
+        buf.write_byte(0xd1)
+        buf.write_u16_be(v.to(i16).to(u16))
+    } else if v >= -2147483648 {
+        buf.write_byte(0xd2)
+        buf.write_u32_be(v.to(i32).to(u32))
+    } else {
+        buf.write_byte(0xd3)
+        buf.write_u64_be(v.to(u64))
+    }
+}
+
+fn write_f32(buf: ByteBuffer, v: f32) {
+    let bits = @ptrv(&v, u32)
+    buf.write_byte(0xca)
+    buf.write_u32_be(bits)
+}
+
+fn write_f64(buf: ByteBuffer, v: f64) {
+    buf.write_byte(0xcb)
+    buf.write_f64_be(v)
+}
+
+fn write_str_header(buf: ByteBuffer, len: uint) {
+    if len <= 31 {
+        buf.write_byte((0xa0 | len).to(u8))
+    } else if len <= 0xff {
+        buf.write_byte(0xd9)
+        buf.write_byte(len.to(u8))
+    } else if len <= 0xffff {
+        buf.write_byte(0xda)
+        buf.write_u16_be(len.to(u16))
+    } else if len <= 0xffffffff {
+        buf.write_byte(0xdb)
+        buf.write_u32_be(len.to(u32))
+    } else {
+        panic("MessagePack str exceeds 4 GiB limit")
+    }
+}
+
+fn write_str(buf: ByteBuffer, s: local &[u8]) {
+    write_str_header(buf, s.length)
+    if s.length > 0 : buf.write(s)
+}
+
+fn write_bin_header(buf: ByteBuffer, len: uint) {
+    if len <= 0xff {
+        buf.write_byte(0xc4)
+        buf.write_byte(len.to(u8))
+    } else if len <= 0xffff {
+        buf.write_byte(0xc5)
+        buf.write_u16_be(len.to(u16))
+    } else if len <= 0xffffffff {
+        buf.write_byte(0xc6)
+        buf.write_u32_be(len.to(u32))
+    } else {
+        panic("MessagePack bin exceeds 4 GiB limit")
+    }
+}
+
+fn write_bin(buf: ByteBuffer, b: local &[u8]) {
+    write_bin_header(buf, b.length)
+    if b.length > 0 : buf.write(b)
+}
+
+fn write_array_header(buf: ByteBuffer, len: uint) {
+    if len <= 15 {
+        buf.write_byte((0x90 | len).to(u8))
+    } else if len <= 0xffff {
+        buf.write_byte(0xdc)
+        buf.write_u16_be(len.to(u16))
+    } else if len <= 0xffffffff {
+        buf.write_byte(0xdd)
+        buf.write_u32_be(len.to(u32))
+    } else {
+        panic("MessagePack array exceeds 2^32 - 1 elements")
+    }
+}
+
+fn write_map_header(buf: ByteBuffer, len: uint) {
+    if len <= 15 {
+        buf.write_byte((0x80 | len).to(u8))
+    } else if len <= 0xffff {
+        buf.write_byte(0xde)
+        buf.write_u16_be(len.to(u16))
+    } else if len <= 0xffffffff {
+        buf.write_byte(0xdf)
+        buf.write_u32_be(len.to(u32))
+    } else {
+        panic("MessagePack map exceeds 2^32 - 1 entries")
+    }
+}
+
+fn write_ext(buf: ByteBuffer, ext_type: i8, data: local &[u8]) {
+    let len = data.length
+    if len == 1 {
+        buf.write_byte(0xd4)
+    } else if len == 2 {
+        buf.write_byte(0xd5)
+    } else if len == 4 {
+        buf.write_byte(0xd6)
+    } else if len == 8 {
+        buf.write_byte(0xd7)
+    } else if len == 16 {
+        buf.write_byte(0xd8)
+    } else if len <= 0xff {
+        buf.write_byte(0xc7)
+        buf.write_byte(len.to(u8))
+    } else if len <= 0xffff {
+        buf.write_byte(0xc8)
+        buf.write_u16_be(len.to(u16))
+    } else if len <= 0xffffffff {
+        buf.write_byte(0xc9)
+        buf.write_u32_be(len.to(u32))
+    } else {
+        panic("MessagePack ext exceeds 4 GiB limit")
+    }
+    buf.write_byte(ext_type.to(u8))
+    if len > 0 : buf.write(data)
+}
+
+fn write_timestamp(buf: ByteBuffer, ts: Timestamp) {
+    let ext = ts.to_ext()
+    write_ext(buf, ext.type, ext.data)
+}
+
+fn pointer_identity[T](value: T) uint $inline {
+    #if T.$is_pointer
+    @unsafe
+    return mem.identity(value.@cast(ptr))
+    #else
+    #error "pointer_identity requires a pointer type"
+    #end
+}
+
+fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: Array[uint]) {
+    match v.kind {
+        Kind.nil => write_nil(buf)
+        Kind.bool => write_bool(buf, v.bool)
+        Kind.int => write_int(buf, v.int)
+        Kind.uint => write_uint(buf, v.uint)
+        Kind.float => {
+            if v.is_float32 : write_f32(buf, v.float32)
+            else : write_f64(buf, v.float)
+        }
+        Kind.str => write_str(buf, v.str)
+        Kind.bin => write_bin(buf, v.bin)
+        Kind.ext => {
+            let ext = v.ext
+            write_ext(buf, ext.type, ext.data)
+        }
+        Kind.array => {
+            if depth >= MAX_DEPTH {
+                write_nil(buf)
+                return
+            }
+            let items = v.array
+            let node = pointer_identity(items)
+            if stack.contains(node) {
+                write_nil(buf)
+                return
+            }
+            stack.append(node)
+            write_array_header(buf, items.length)
+            each items as item {
+                write_value(item, buf, depth + 1, stack)
+            }
+            stack.pop_last() _
+        }
+        Kind.map => {
+            if depth >= MAX_DEPTH {
+                write_nil(buf)
+                return
+            }
+            let items = v.entries
+            let node = pointer_identity(items)
+            if stack.contains(node) {
+                write_nil(buf)
+                return
+            }
+            stack.append(node)
+            write_map_header(buf, items.length)
+            each items as entry {
+                write_value(entry.key, buf, depth + 1, stack)
+                write_value(entry.value, buf, depth + 1, stack)
+            }
+            stack.pop_last() _
+        }
+    }
+}

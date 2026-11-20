@@ -1,0 +1,703 @@
+use valk.io
+use valk.time
+
+/// Extension type code reserved by the MessagePack specification for timestamps (`-1`).
++ value TIMESTAMP_EXT_TYPE (-1)
+
+/// Maximum valid nanosecond value for a MessagePack timestamp (`999_999_999`).
+value MAX_TIMESTAMP_NANOS (999_999_999)
+
+/// The kind of a decoded or constructed MessagePack `Value`.
++ enum Kind {
+    /// MessagePack `nil` (`0xc0`).
+    nil
+    /// MessagePack boolean (`false` / `true`).
+    bool
+    /// Signed 64-bit integer.
+    int
+    /// Unsigned 64-bit integer.
+    uint
+    /// IEEE 754 floating-point number (`f32` or `f64`).
+    float
+    /// UTF-8 string (`str`).
+    str
+    /// Raw binary bytes (`bin`).
+    bin
+    /// Ordered sequence of `Value` items (`array`).
+    array
+    /// Ordered sequence of `MapEntry` key/value pairs (`map`).
+    map
+    /// Extension value (`ext`) with an `i8` type tag and raw byte payload.
+    ext
+}
+
+/// Wrapper for raw binary bytes (`bin`) in typed structs and classes.
+///
+/// Use `Binary` on a field when you want MessagePack `bin` format instead of `str`.
++ class Binary {
+    /// The raw bytes.
+    + data: String
+
+    /// Creates a `Binary` by copying `data`.
+    + static fn new(data: local &[u8]) Binary {
+        return Binary { data: data.to_string() }
+    }
+
+    /// Creates a `Binary` directly from `data`.
+    + static fn from_string(data: String) Binary {
+        return Binary { data: data }
+    }
+
+    /// Returns the number of bytes.
+    + get length: uint {
+        return this.data.bytes
+    }
+
+    /// Returns true when both `Binary` values contain identical bytes.
+    + fn equals(other: Binary) bool $eq {
+        return this.data == other.data
+    }
+}
+
+/// A MessagePack extension value (`ext`) consisting of a signed 8-bit type code and raw bytes.
+///
+/// Type codes `-128 .. -1` are reserved by the MessagePack specification (`-1` is Timestamp);
+/// `0 .. 127` are application-defined.
++ class Ext {
+    /// Extension type code (`-128 .. 127`).
+    + type: i8
+    /// Raw extension payload bytes.
+    + data: String
+
+    /// Creates an `Ext` value by copying `data`.
+    + static fn new(type: i8, data: local &[u8]) Ext {
+        return Ext {
+            type: type
+            data: data.to_string()
+        }
+    }
+
+    /// Returns true when both extension values have the same type code and payload bytes.
+    + fn equals(other: Ext) bool $eq {
+        return this.type == other.type && this.data == other.data
+    }
+}
+
+/// A MessagePack Timestamp extension value (`ext` type `-1`).
+///
+/// Stores seconds since the Unix epoch (`1970-01-01T00:00:00Z`) and non-negative nanoseconds
+/// in the range `0 .. 999_999_999`. Encodes automatically in the shortest of the 32-bit,
+/// 64-bit, or 96-bit timestamp formats.
++ class Timestamp {
+    /// Whole seconds since the Unix epoch (may be negative for dates before 1970).
+    + seconds: i64
+    /// Sub-second nanoseconds in `0 .. 999_999_999`.
+    + nanoseconds: u32 (0)
+
+    /// Creates a validated `Timestamp`, throwing `.invalid_format` if `nanoseconds > 999_999_999`.
+    + static fn new(seconds: i64, nanoseconds: u32 (0)) Timestamp !Error {
+        if nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format { message: "Timestamp nanoseconds must be <= 999999999" }
+        }
+        return Timestamp {
+            seconds: seconds
+            nanoseconds: nanoseconds
+        }
+    }
+
+    /// Decodes a `Timestamp` from a MessagePack `Ext` (must have `type == -1` and 4, 8, or 12 bytes).
+    + static fn from_ext(ext: Ext) Timestamp !Error {
+        if ext.type != TIMESTAMP_EXT_TYPE {
+            throw .type_mismatch { message: "Expected timestamp ext type -1" }
+        }
+        let data = ext.data
+        let len = data.bytes
+        if len == 4 {
+            let secs = read_be_u32(data, 0)
+            return Timestamp { seconds: secs.to(i64), nanoseconds: 0 }
+        }
+        if len == 8 {
+            let packed = read_be_u64(data, 0)
+            let nanos = (packed >> 34).to(u32)
+            if nanos > MAX_TIMESTAMP_NANOS {
+                throw .invalid_format { message: "Timestamp64 nanoseconds exceed 999999999" }
+            }
+            let secs = (packed & 0x00000003ffffffff).to(i64)
+            return Timestamp { seconds: secs, nanoseconds: nanos }
+        }
+        if len == 12 {
+            let nanos = read_be_u32(data, 0)
+            if nanos > MAX_TIMESTAMP_NANOS {
+                throw .invalid_format { message: "Timestamp96 nanoseconds exceed 999999999" }
+            }
+            let secs = read_be_u64(data, 4).to(i64)
+            return Timestamp { seconds: secs, nanoseconds: nanos }
+        }
+        throw .invalid_format { message: "Invalid timestamp ext length: expected 4, 8, or 12 bytes" }
+    }
+
+    /// Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
+    + fn to_ext() Ext {
+        let buf = ByteBuffer.new(12)
+        if this.seconds >= 0 && this.seconds <= 0x3ffffffff {
+            let data64: u64 = (this.nanoseconds.to(u64) << 34) | this.seconds.to(u64)
+            if (data64 & 0xffffffff00000000) == 0 {
+                buf.write_u32_be(data64.to(u32))
+            } else {
+                buf.write_u64_be(data64)
+            }
+        } else {
+            buf.write_u32_be(this.nanoseconds)
+            buf.write_u64_be(this.seconds.to(u64))
+        }
+        return Ext {
+            type: TIMESTAMP_EXT_TYPE
+            data: buf.into_string()
+        }
+    }
+
+    /// Converts a `time.DateTime` to a `Timestamp` (microsecond precision).
+    + static fn from_datetime(dt: time.DateTime) Timestamp {
+        let us = dt.unix_us()
+        let secs = us / 1_000_000
+        let rem = us % 1_000_000
+        if rem < 0 {
+            secs -= 1
+            rem += 1_000_000
+        }
+        return Timestamp {
+            seconds: secs.to(i64)
+            nanoseconds: (rem * 1000).to(u32)
+        }
+    }
+
+    /// Converts this `Timestamp` to a UTC `time.DateTime` (truncated to microseconds).
+    + fn to_datetime() time.DateTime !Error {
+        if this.seconds > 9_223_372_036_854 || this.seconds < -9_223_372_036_854 {
+            throw .type_mismatch { message: "Timestamp out of DateTime range" }
+        }
+        let us = this.seconds * 1_000_000 + (this.nanoseconds / 1000).to(i64)
+        return time.DateTime.from_unix_us(us.to(int)) ! throw .type_mismatch { message: "Timestamp out of DateTime range" }
+    }
+
+    /// Returns true when both timestamps represent the exact same instant.
+    + fn equals(other: Timestamp) bool $eq {
+        return this.seconds == other.seconds && this.nanoseconds == other.nanoseconds
+    }
+}
+
+/// A single key/value pair inside a MessagePack map.
+///
+/// MessagePack maps allow arbitrary value types as keys (strings, integers, booleans, arrays, etc.)
+/// and preserve entry order.
++ class MapEntry {
+    /// Entry key.
+    + key: Value
+    /// Entry value.
+    + value: Value
+
+    /// Creates a `MapEntry` with `key` and `value`.
+    + static fn new(key: Value, value: Value) MapEntry {
+        return MapEntry { key: key, value: value }
+    }
+
+    /// Returns true when both key and value are equal.
+    + fn equals(other: MapEntry) bool $eq {
+        return this.key == other.key && this.value == other.value
+    }
+}
+
+/// A dynamically typed MessagePack value covering every type in the MessagePack specification.
+///
+/// Supports indexing with `value["key"]` (for maps) and `value[index]` (for arrays),
+/// returning `Value.nil()` when absent. Use `*_value()` methods for strict typed extraction.
++ class Value {
+    /// The MessagePack kind held by this value.
+    ~ kind: Kind
+    - bool_val: bool (false)
+    - int_val: i64 (0)
+    - uint_val: u64 (0)
+    - float_val: f64 (0.0)
+    - float32_val: f32 (0.0)
+    - is_f32: bool (false)
+    - str_val: String ("")
+    - array_val: ?Array[Value] (null)
+    - entries_val: ?Array[MapEntry] (null)
+    - ext_type_val: i8 (0)
+
+    /// Creates a `nil` value.
+    + static fn nil() Value {
+        return Value { kind: Kind.nil }
+    }
+
+    /// Creates a boolean value.
+    + static fn from_bool(v: bool) Value {
+        return Value { kind: Kind.bool, bool_val: v }
+    }
+
+    /// Creates a signed 64-bit integer value.
+    + static fn from_int(v: i64) Value {
+        return Value { kind: Kind.int, int_val: v }
+    }
+
+    /// Creates an unsigned 64-bit integer value.
+    + static fn from_uint(v: u64) Value {
+        return Value { kind: Kind.uint, uint_val: v }
+    }
+
+    /// Creates a 32-bit floating-point value (encoded as MessagePack `float 32`).
+    + static fn from_f32(v: f32) Value {
+        return Value { kind: Kind.float, float_val: v.to(f64), float32_val: v, is_f32: true }
+    }
+
+    /// Creates a 64-bit floating-point value (encoded as MessagePack `float 64`).
+    + static fn from_f64(v: f64) Value {
+        return Value { kind: Kind.float, float_val: v, is_f32: false }
+    }
+
+    /// Creates a 64-bit floating-point value.
+    + static fn from_float(v: f64) Value {
+        return Value.from_f64(v)
+    }
+
+    /// Creates a UTF-8 string value (`str`).
+    + static fn from_str(v: String) Value {
+        return Value { kind: Kind.str, str_val: v }
+    }
+
+    /// Creates a binary byte-array value (`bin`).
+    + static fn from_bin(v: local &[u8]) Value {
+        return Value { kind: Kind.bin, str_val: v.to_string() }
+    }
+
+    static fn from_bin_string(v: String) Value {
+        return Value { kind: Kind.bin, str_val: v }
+    }
+
+    /// Creates an array value (`array`).
+    + static fn from_array(items: Array[Value] (.{})) Value {
+        return Value { kind: Kind.array, array_val: items }
+    }
+
+    /// Creates a map value (`map`) from a string-keyed `Map[Value]`.
+    + static fn from_map(items: Map[Value]) Value {
+        let entries = Array[MapEntry]{}
+        each items as val, key {
+            entries.append(MapEntry { key: Value.from_str(key), value: val })
+        }
+        return Value { kind: Kind.map, entries_val: entries }
+    }
+
+    /// Creates a map value (`map`) from an ordered list of `MapEntry` pairs (supports non-string keys).
+    + static fn from_entries(entries: Array[MapEntry] (.{})) Value {
+        return Value { kind: Kind.map, entries_val: entries }
+    }
+
+    /// Creates an extension value (`ext`).
+    + static fn from_ext(ext_type: i8, data: local &[u8]) Value {
+        return Value { kind: Kind.ext, ext_type_val: ext_type, str_val: data.to_string() }
+    }
+
+    static fn from_ext_string(ext_type: i8, data: String) Value {
+        return Value { kind: Kind.ext, ext_type_val: ext_type, str_val: data }
+    }
+
+    /// Creates a Timestamp extension value (`ext` type `-1`).
+    + static fn from_timestamp(ts: Timestamp) Value {
+        let ext = ts.to_ext()
+        return Value { kind: Kind.ext, ext_type_val: ext.type, str_val: ext.data }
+    }
+
+    /// Returns the kind name: `"nil"`, `"bool"`, `"int"`, `"uint"`, `"float"`, `"str"`, `"bin"`, `"array"`, `"map"`, or `"ext"`.
+    + fn kind_name() String {
+        return match this.kind : String {
+            Kind.nil => "nil"
+            Kind.bool => "bool"
+            Kind.int => "int"
+            Kind.uint => "uint"
+            Kind.float => "float"
+            Kind.str => "str"
+            Kind.bin => "bin"
+            Kind.array => "array"
+            Kind.map => "map"
+            Kind.ext => "ext"
+        }
+    }
+
+    /// Returns true when the value is `nil`.
+    + get is_nil: bool { return this.kind == Kind.nil }
+    /// Returns true when the value is a boolean.
+    + get is_bool: bool { return this.kind == Kind.bool }
+    /// Returns true when the value is stored as a signed integer.
+    + get is_int: bool { return this.kind == Kind.int }
+    /// Returns true when the value is stored as an unsigned integer.
+    + get is_uint: bool { return this.kind == Kind.uint }
+    /// Returns true when the value is either a signed or unsigned integer.
+    + get is_integer: bool { return this.kind == Kind.int || this.kind == Kind.uint }
+    /// Returns true when the value is a float (`f32` or `f64`).
+    + get is_float: bool { return this.kind == Kind.float }
+    /// Returns true when the value is specifically a 32-bit float.
+    + get is_float32: bool { return this.kind == Kind.float && this.is_f32 }
+    /// Returns true when the value is specifically a 64-bit float.
+    + get is_float64: bool { return this.kind == Kind.float && !this.is_f32 }
+    /// Returns true when the value is any integer or float.
+    + get is_number: bool { return this.kind == Kind.int || this.kind == Kind.uint || this.kind == Kind.float }
+    /// Returns true when the value is a UTF-8 string (`str`).
+    + get is_str: bool { return this.kind == Kind.str }
+    /// Returns true when the value is binary data (`bin`).
+    + get is_bin: bool { return this.kind == Kind.bin }
+    /// Returns true when the value is an array.
+    + get is_array: bool { return this.kind == Kind.array }
+    /// Returns true when the value is a map.
+    + get is_map: bool { return this.kind == Kind.map }
+    /// Returns true when the value is an extension (`ext`).
+    + get is_ext: bool { return this.kind == Kind.ext }
+    /// Returns true when the value is a Timestamp extension (`ext` with `type == -1`).
+    + get is_timestamp: bool { return this.kind == Kind.ext && this.ext_type_val == TIMESTAMP_EXT_TYPE }
+
+    /// Returns the boolean held, or `false` if not a boolean.
+    + get bool: bool {
+        return this.kind == Kind.bool ? this.bool_val : false
+    }
+
+    /// Returns the boolean held, throwing `.type_mismatch` otherwise.
+    + fn bool_value() bool !Error {
+        if this.kind != Kind.bool {
+            throw .type_mismatch { message: "Expected bool, got " + this.kind_name() }
+        }
+        return this.bool_val
+    }
+
+    /// Returns the integer held as `i64`, or `0` when not convertible.
+    + get int: i64 {
+        return this.int_value() !? 0
+    }
+
+    /// Returns the integer held as `i64`, accepting `int` or `uint <= i64.$max`.
+    + fn int_value() i64 !Error {
+        if this.kind == Kind.int : return this.int_val
+        if this.kind == Kind.uint {
+            if this.uint_val > i64.$max.to(u64) {
+                throw .type_mismatch { message: "Unsigned integer exceeds i64 maximum" }
+            }
+            return this.uint_val.to(i64)
+        }
+        throw .type_mismatch { message: "Expected integer, got " + this.kind_name() }
+    }
+
+    /// Returns the integer held as `u64`, or `0` when negative or not an integer.
+    + get uint: u64 {
+        return this.uint_value() !? 0
+    }
+
+    /// Returns the integer held as `u64`, accepting `uint` or non-negative `int`.
+    + fn uint_value() u64 !Error {
+        if this.kind == Kind.uint : return this.uint_val
+        if this.kind == Kind.int {
+            if this.int_val < 0 {
+                throw .type_mismatch { message: "Negative integer cannot convert to unsigned" }
+            }
+            return this.int_val.to(u64)
+        }
+        throw .type_mismatch { message: "Expected unsigned integer, got " + this.kind_name() }
+    }
+
+    /// Returns the number held as `f64`, or `0.0` when not a number.
+    + get float: f64 {
+        return this.float_value() !? 0.0
+    }
+
+    /// Returns the number held as `f64`, accepting `float`, `int`, or `uint`.
+    + fn float_value() f64 !Error {
+        if this.kind == Kind.float : return this.float_val
+        if this.kind == Kind.int : return this.int_val.to(f64)
+        if this.kind == Kind.uint : return this.uint_val.to(f64)
+        throw .type_mismatch { message: "Expected float, got " + this.kind_name() }
+    }
+
+    /// Returns the number held as `f32`, or `0.0` when not a number.
+    + get float32: f32 {
+        return this.float32_value() !? 0.0
+    }
+
+    /// Returns the number held as `f32`, throwing `.type_mismatch` on overflow or non-number.
+    + fn float32_value() f32 !Error {
+        if this.kind == Kind.float {
+            if this.is_f32 : return this.float32_val
+            return f64_to_f32_checked(this.float_val) !>
+        }
+        if this.kind == Kind.int : return f64_to_f32_checked(this.int_val.to(f64)) !>
+        if this.kind == Kind.uint : return f64_to_f32_checked(this.uint_val.to(f64)) !>
+        throw .type_mismatch { message: "Expected float32, got " + this.kind_name() }
+    }
+
+    /// Returns the UTF-8 string held, or `""` when not a string.
+    + get str: String {
+        return this.kind == Kind.str ? this.str_val : ""
+    }
+
+    /// Alias for `str`: returns the UTF-8 string held, or `""` when not a string.
+    + get string: String {
+        return this.str
+    }
+
+    /// Returns the UTF-8 string held, throwing `.type_mismatch` otherwise.
+    + fn str_value() String !Error {
+        if this.kind != Kind.str {
+            throw .type_mismatch { message: "Expected str, got " + this.kind_name() }
+        }
+        return this.str_val
+    }
+
+    /// Returns the binary bytes held, or `""` when not binary.
+    + get bin: String {
+        return this.kind == Kind.bin ? this.str_val : ""
+    }
+
+    /// Returns the binary bytes held, throwing `.type_mismatch` otherwise.
+    + fn bin_value() String !Error {
+        if this.kind != Kind.bin {
+            throw .type_mismatch { message: "Expected bin, got " + this.kind_name() }
+        }
+        return this.str_val
+    }
+
+    /// Returns the array items held, or an empty array when not an array.
+    + get array: Array[Value] {
+        let arr = this.array_val
+        if this.kind == Kind.array && isset(arr) : return arr
+        return Array[Value]{}
+    }
+
+    /// Returns the array items held, throwing `.type_mismatch` otherwise.
+    + fn array_value() Array[Value] !Error {
+        let arr = this.array_val
+        if this.kind != Kind.array || !isset(arr) {
+            throw .type_mismatch { message: "Expected array, got " + this.kind_name() }
+        }
+        return arr
+    }
+
+    /// Returns the ordered map entries held, or an empty array when not a map.
+    + get entries: Array[MapEntry] {
+        let items = this.entries_val
+        if this.kind == Kind.map && isset(items) : return items
+        return Array[MapEntry]{}
+    }
+
+    /// Returns the ordered map entries held, throwing `.type_mismatch` otherwise.
+    + fn entries_value() Array[MapEntry] !Error {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) {
+            throw .type_mismatch { message: "Expected map, got " + this.kind_name() }
+        }
+        return items
+    }
+
+    /// Returns string-keyed entries as a `Map[Value]`, or an empty map when not a map.
+    + get map: Map[Value] {
+        let out = Map[Value]{}
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) : return out
+        each items as entry {
+            if entry.key.is_str {
+                out.set(entry.key.str_val, entry.value)
+            }
+        }
+        return out
+    }
+
+    /// Returns string-keyed entries as a `Map[Value]`, throwing `.type_mismatch` when not a map.
+    + fn map_value() Map[Value] !Error {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) {
+            throw .type_mismatch { message: "Expected map, got " + this.kind_name() }
+        }
+        let out = Map[Value]{}
+        each items as entry {
+            if entry.key.is_str {
+                out.set(entry.key.str_val, entry.value)
+            }
+        }
+        return out
+    }
+
+    /// Returns the extension value held, or a zero `Ext` when not an extension.
+    + get ext: Ext {
+        if this.kind == Kind.ext : return Ext { type: this.ext_type_val, data: this.str_val }
+        return Ext { type: 0, data: "" }
+    }
+
+    /// Returns the extension value held, throwing `.type_mismatch` otherwise.
+    + fn ext_value() Ext !Error {
+        if this.kind != Kind.ext {
+            throw .type_mismatch { message: "Expected ext, got " + this.kind_name() }
+        }
+        return Ext { type: this.ext_type_val, data: this.str_val }
+    }
+
+    /// Decodes a `Timestamp` from this value if it is an `ext` with `type == -1`.
+    + fn timestamp_value() Timestamp !Error {
+        let ext = this.ext_value() !>
+        return Timestamp.from_ext(ext) !>
+    }
+
+    /// Returns byte length for `str`/`bin`/`ext`, item count for `array`/`map`, or `0` otherwise.
+    + get length: uint {
+        if this.kind == Kind.str || this.kind == Kind.bin || this.kind == Kind.ext : return this.str_val.bytes
+        if this.kind == Kind.array {
+            let arr = this.array_val
+            return isset(arr) ? arr.length : 0
+        }
+        if this.kind == Kind.map {
+            let items = this.entries_val
+            return isset(items) ? items.length : 0
+        }
+        return 0
+    }
+
+    /// Returns the array element at `key` or the map value for string `key`, or `Value.nil()` when absent.
+    ///
+    /// Backs `value[key]`.
+    + fn get(key: uint | String) Value $offset {
+        if this.kind == Kind.array {
+            match key {
+                uint as idx => {
+                    let arr = this.array_val
+                    if isset(arr) : return arr.get(idx) !? Value.nil()
+                }
+                default => return Value.nil()
+            }
+            return Value.nil()
+        }
+        if this.kind == Kind.map {
+            match key {
+                String as name => {
+                    let items = this.entries_val
+                    if !isset(items) : return Value.nil()
+                    let found: ?Value = null
+                    each items as entry {
+                        if entry.key.is_str && entry.key.str_val == name {
+                            found = entry.value
+                        }
+                    }
+                    if isset(found) : return found
+                }
+                default => return Value.nil()
+            }
+        }
+        return Value.nil()
+    }
+
+    /// Looks up a map entry by an arbitrary `Value` key (supports integer, bool, binary, or compound keys).
+    ///
+    /// Throws `.type_mismatch` when this value is not a map, or `.missing_field` when no matching key exists.
+    + fn get_key(key: Value) Value !Error {
+        let items = this.entries_value() !>
+        let found: ?Value = null
+        each items as entry {
+            if entry.key == key {
+                found = entry.value
+            }
+        }
+        if isset(found) : return found
+        throw .missing_field { message: "Key not found in map" }
+    }
+
+    /// Returns true when this value is a map containing string key `key`.
+    + fn has(key: String) bool {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) : return false
+        each items as entry {
+            if entry.key.is_str && entry.key.str_val == key : return true
+        }
+        return false
+    }
+
+    /// Deep structural equality; backs `==`.
+    ///
+    /// Signed and unsigned integers representing the same numeric value compare equal.
+    + fn equals(other: Value) bool $eq {
+        if this.kind != other.kind {
+            if this.kind == Kind.int && other.kind == Kind.uint {
+                return this.int_val >= 0 && this.int_val.to(u64) == other.uint_val
+            }
+            if this.kind == Kind.uint && other.kind == Kind.int {
+                return other.int_val >= 0 && this.uint_val == other.int_val.to(u64)
+            }
+            return false
+        }
+        match this.kind {
+            Kind.nil => return true
+            Kind.bool => return this.bool_val == other.bool_val
+            Kind.int => return this.int_val == other.int_val
+            Kind.uint => return this.uint_val == other.uint_val
+            Kind.float => return this.float_val == other.float_val
+            Kind.str => return this.str_val == other.str_val
+            Kind.bin => return this.str_val == other.str_val
+            Kind.ext => return this.ext_type_val == other.ext_type_val && this.str_val == other.str_val
+            Kind.array => {
+                let a = this.array
+                let b = other.array
+                if a.length != b.length : return false
+                let i: uint = 0
+                while i < a.length {
+                    let av = a.get(i) ! return false
+                    let bv = b.get(i) ! return false
+                    if av != bv : return false
+                    i++
+                }
+                return true
+            }
+            Kind.map => {
+                let a = this.entries
+                let b = other.entries
+                if a.length != b.length : return false
+                let i: uint = 0
+                while i < a.length {
+                    let ae = a.get(i) ! return false
+                    let be = b.get(i) ! return false
+                    if ae != be : return false
+                    i++
+                }
+                return true
+            }
+        }
+    }
+
+    /// Encodes this value to MessagePack bytes.
+    + fn encode() String {
+        return encode(this)
+    }
+
+    /// Encodes this value to MessagePack bytes and writes them to `out`.
+    + fn encode_into(out: io.Writer) uint !io.IoError {
+        return encode_into(this, out) !>
+    }
+}
+
+fn f64_to_f32_checked(value: f64) f32 !Error {
+    let converted = value.to(f32)
+    // Reject finite f64 values that overflow to f32 infinity
+    if value == value && (value - value) == 0.0 {
+        let check = converted.to(f64) - converted.to(f64)
+        if check != check {
+            throw .type_mismatch { message: "Float value overflows f32" }
+        }
+    }
+    return converted
+}
+
+fn read_be_u32(data: String, offset: uint) u32 {
+    let b0 = data[offset].to(u32)
+    let b1 = data[offset + 1].to(u32)
+    let b2 = data[offset + 2].to(u32)
+    let b3 = data[offset + 3].to(u32)
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn read_be_u64(data: String, offset: uint) u64 {
+    let hi = read_be_u32(data, offset).to(u64)
+    let lo = read_be_u32(data, offset + 4).to(u64)
+    return (hi << 32) | lo
+}

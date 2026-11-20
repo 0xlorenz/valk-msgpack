@@ -1,0 +1,375 @@
+use msgpack
+
+fn to_hex(data: String) String {
+    let digits = "0123456789abcdef"
+    let buf = ByteBuffer.new(data.bytes * 2)
+    let i: uint = 0
+    while i < data.bytes {
+        let b = data[i]
+        buf.write_byte(digits[(b >> 4).to(uint)])
+        buf.write_byte(digits[(b & 0x0f).to(uint)])
+        i++
+    }
+    return buf.into_string()
+}
+
+fn hex_nibble(ch: u8) u8 {
+    if ch >= '0' && ch <= '9' : return ch - '0'
+    if ch >= 'a' && ch <= 'f' : return ch - 'a' + 10
+    if ch >= 'A' && ch <= 'F' : return ch - 'A' + 10
+    panic("Invalid hex digit")
+}
+
+fn from_hex(hex: String) String {
+    let buf = ByteBuffer.new(hex.bytes / 2)
+    let i: uint = 0
+    while i < hex.bytes {
+        let ch = hex[i]
+        if ch == ' ' || ch == '\n' || ch == '\t' {
+            i++
+            continue
+        }
+        let hi = hex_nibble(ch)
+        let lo = hex_nibble(hex[i + 1])
+        buf.write_byte((hi << 4) | lo)
+        i += 2
+    }
+    return buf.into_string()
+}
+
+fn repeat_byte(b: u8, count: uint) String {
+    let buf = ByteBuffer.new(count)
+    buf.fill(b, count)
+    return buf.into_string()
+}
+
+test "Official spec example vector: {compact: true, schema: 0}" {
+    let entries = Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_str("compact"), msgpack.Value.from_bool(true))
+        msgpack.MapEntry.new(msgpack.Value.from_str("schema"), msgpack.Value.from_int(0))
+    }
+    let val = msgpack.Value.from_entries(entries)
+    let encoded = msgpack.encode(val)
+    assert(to_hex(encoded) == "82a7636f6d70616374c3a6736368656d6100")
+
+    let decoded = msgpack.decode(encoded) ! panic(E.message)
+    assert(decoded.is_map)
+    assert(decoded.length == 2)
+    assert(decoded["compact"].bool == true)
+    assert(decoded["schema"].int == 0)
+    assert(decoded == val)
+}
+
+test "Nil and booleans wire format" {
+    assert(to_hex(msgpack.encode(msgpack.Value.nil())) == "c0")
+    assert(to_hex(msgpack.encode(false)) == "c2")
+    assert(to_hex(msgpack.encode(true)) == "c3")
+
+    let v_nil = msgpack.decode(from_hex("c0")) ! panic(E.message)
+    assert(v_nil.is_nil)
+    assert(v_nil.kind == msgpack.Kind.nil)
+
+    let v_false = msgpack.decode(from_hex("c2")) ! panic(E.message)
+    assert(v_false.is_bool && !v_false.bool)
+
+    let v_true = msgpack.decode(from_hex("c3")) ! panic(E.message)
+    assert(v_true.is_bool && v_true.bool)
+}
+
+test "Integer shortest-form boundaries (positive and unsigned)" {
+    // Positive fixint: 0 .. 127
+    assert(to_hex(msgpack.encode(0)) == "00")
+    assert(to_hex(msgpack.encode(1)) == "01")
+    assert(to_hex(msgpack.encode(42)) == "2a")
+    assert(to_hex(msgpack.encode(127)) == "7f")
+
+    // uint 8: 128 .. 255
+    assert(to_hex(msgpack.encode(128)) == "cc80")
+    assert(to_hex(msgpack.encode(255)) == "ccff")
+
+    // uint 16: 256 .. 65535
+    assert(to_hex(msgpack.encode(256)) == "cd0100")
+    assert(to_hex(msgpack.encode(65535)) == "cdffff")
+
+    // uint 32: 65536 .. 4294967295
+    assert(to_hex(msgpack.encode(65536)) == "ce00010000")
+    assert(to_hex(msgpack.encode(4294967295)) == "ceffffffff")
+
+    // uint 64: 4294967296 .. u64.$max
+    assert(to_hex(msgpack.encode(4294967296)) == "cf0000000100000000")
+    assert(to_hex(msgpack.encode(i64.$max)) == "cf7fffffffffffffff")
+    let over_i64: u64 = i64.$max.to(u64) + 1
+    assert(to_hex(msgpack.encode(over_i64)) == "cf8000000000000000")
+    assert(to_hex(msgpack.encode(u64.$max)) == "cfffffffffffffffff")
+
+    // Decode all boundaries back
+    assert((msgpack.decode(from_hex("00")) ! panic(E.message)).int == 0)
+    assert((msgpack.decode(from_hex("7f")) ! panic(E.message)).int == 127)
+    assert((msgpack.decode(from_hex("cc80")) ! panic(E.message)).int == 128)
+    assert((msgpack.decode(from_hex("ccff")) ! panic(E.message)).int == 255)
+    assert((msgpack.decode(from_hex("cd0100")) ! panic(E.message)).int == 256)
+    assert((msgpack.decode(from_hex("cdffff")) ! panic(E.message)).int == 65535)
+    assert((msgpack.decode(from_hex("ce00010000")) ! panic(E.message)).int == 65536)
+    assert((msgpack.decode(from_hex("ceffffffff")) ! panic(E.message)).int == 4294967295)
+    assert((msgpack.decode(from_hex("cf0000000100000000")) ! panic(E.message)).int == 4294967296)
+    assert((msgpack.decode(from_hex("cf7fffffffffffffff")) ! panic(E.message)).int == i64.$max)
+
+    let dec_over = msgpack.decode(from_hex("cf8000000000000000")) ! panic(E.message)
+    assert(dec_over.is_uint)
+    assert(dec_over.uint == over_i64)
+
+    let dec_umax = msgpack.decode(from_hex("cfffffffffffffffff")) ! panic(E.message)
+    assert(dec_umax.is_uint)
+    assert(dec_umax.uint == u64.$max)
+}
+
+test "Integer shortest-form boundaries (negative)" {
+    // Negative fixint: -1 .. -32
+    assert(to_hex(msgpack.encode(-1)) == "ff")
+    assert(to_hex(msgpack.encode(-32)) == "e0")
+
+    // int 8: -33 .. -128
+    assert(to_hex(msgpack.encode(-33)) == "d0df")
+    assert(to_hex(msgpack.encode(-128)) == "d080")
+
+    // int 16: -129 .. -32768
+    assert(to_hex(msgpack.encode(-129)) == "d1ff7f")
+    assert(to_hex(msgpack.encode(-32768)) == "d18000")
+
+    // int 32: -32769 .. -2147483648
+    assert(to_hex(msgpack.encode(-32769)) == "d2ffff7fff")
+    assert(to_hex(msgpack.encode(-2147483648)) == "d280000000")
+
+    // int 64: -2147483649 .. i64.$min
+    assert(to_hex(msgpack.encode(-2147483649)) == "d3ffffffff7fffffff")
+    assert(to_hex(msgpack.encode(i64.$min)) == "d38000000000000000")
+
+    // Decode all boundaries back
+    assert((msgpack.decode(from_hex("ff")) ! panic(E.message)).int == -1)
+    assert((msgpack.decode(from_hex("e0")) ! panic(E.message)).int == -32)
+    assert((msgpack.decode(from_hex("d0df")) ! panic(E.message)).int == -33)
+    assert((msgpack.decode(from_hex("d080")) ! panic(E.message)).int == -128)
+    assert((msgpack.decode(from_hex("d1ff7f")) ! panic(E.message)).int == -129)
+    assert((msgpack.decode(from_hex("d18000")) ! panic(E.message)).int == -32768)
+    assert((msgpack.decode(from_hex("d2ffff7fff")) ! panic(E.message)).int == -32769)
+    assert((msgpack.decode(from_hex("d280000000")) ! panic(E.message)).int == -2147483648)
+    assert((msgpack.decode(from_hex("d3ffffffff7fffffff")) ! panic(E.message)).int == -2147483649)
+    assert((msgpack.decode(from_hex("d38000000000000000")) ! panic(E.message)).int == i64.$min)
+}
+
+test "Non-canonical integer decoding" {
+    assert((msgpack.decode(from_hex("cc00")) ! panic(E.message)).int == 0)
+    assert((msgpack.decode(from_hex("cd0001")) ! panic(E.message)).int == 1)
+    assert((msgpack.decode(from_hex("ce0000002a")) ! panic(E.message)).int == 42)
+    assert((msgpack.decode(from_hex("cf0000000000000005")) ! panic(E.message)).int == 5)
+    assert((msgpack.decode(from_hex("d000")) ! panic(E.message)).int == 0)
+    assert((msgpack.decode(from_hex("d0ff")) ! panic(E.message)).int == -1)
+    assert((msgpack.decode(from_hex("d1ffff")) ! panic(E.message)).int == -1)
+    assert((msgpack.decode(from_hex("d2ffffffff")) ! panic(E.message)).int == -1)
+    assert((msgpack.decode(from_hex("d3ffffffffffffffff")) ! panic(E.message)).int == -1)
+}
+
+test "Float32 and Float64 wire format and special values" {
+    let f32_one: f32 = 1.0
+    assert(to_hex(msgpack.encode(f32_one)) == "ca3f800000")
+    let f32_half: f32 = 0.5
+    assert(to_hex(msgpack.encode(f32_half)) == "ca3f000000")
+
+    let f64_one: f64 = 1.0
+    assert(to_hex(msgpack.encode(f64_one)) == "cb3ff0000000000000")
+    let f64_neg_zero: f64 = -0.0
+    assert(to_hex(msgpack.encode(f64_neg_zero)) == "cb8000000000000000")
+
+    let v32 = msgpack.decode(from_hex("ca3f800000")) ! panic(E.message)
+    assert(v32.is_float && v32.is_float32 && !v32.is_float64)
+    assert(v32.float32 == 1.0)
+    assert(v32.float == 1.0)
+    // Re-encoding a decoded f32 stays f32
+    assert(to_hex(msgpack.encode(v32)) == "ca3f800000")
+
+    let v64 = msgpack.decode(from_hex("cb400921fb54442d18")) ! panic(E.message)
+    assert(v64.is_float && v64.is_float64)
+    assert(v64.float == 3.141592653589793)
+
+    // +inf, -inf, NaN
+    let v_pos_inf = msgpack.decode(from_hex("cb7ff0000000000000")) ! panic(E.message)
+    assert(v_pos_inf.float > 1e300)
+    assert(to_hex(msgpack.encode(v_pos_inf)) == "cb7ff0000000000000")
+
+    let v_neg_inf = msgpack.decode(from_hex("cbfff0000000000000")) ! panic(E.message)
+    assert(v_neg_inf.float < -1e300)
+    assert(to_hex(msgpack.encode(v_neg_inf)) == "cbfff0000000000000")
+
+    let v_nan = msgpack.decode(from_hex("cb7ff8000000000000")) ! panic(E.message)
+    assert(v_nan.float != v_nan.float)
+
+    let v32_inf = msgpack.decode(from_hex("ca7f800000")) ! panic(E.message)
+    assert(v32_inf.is_float32 && v32_inf.float32 > 1e30)
+}
+
+test "String wire boundaries: fixstr, str8, str16, str32 and UTF-8" {
+    // fixstr: 0, 1, 31
+    assert(to_hex(msgpack.encode("")) == "a0")
+    assert(to_hex(msgpack.encode("a")) == "a161")
+
+    let s31 = repeat_byte('x', 31)
+    let e31 = msgpack.encode(s31)
+    assert(e31[0] == 0xbf && e31.bytes == 32)
+    assert((msgpack.decode(e31) ! panic(E.message)).str == s31)
+
+    // str8: 32, 255
+    let s32 = repeat_byte('y', 32)
+    let e32 = msgpack.encode(s32)
+    assert(e32[0] == 0xd9 && e32[1] == 32 && e32.bytes == 34)
+    assert((msgpack.decode(e32) ! panic(E.message)).str == s32)
+
+    let s255 = repeat_byte('z', 255)
+    let e255 = msgpack.encode(s255)
+    assert(e255[0] == 0xd9 && e255[1] == 255 && e255.bytes == 257)
+    assert((msgpack.decode(e255) ! panic(E.message)).str == s255)
+
+    // str16: 256, 65535
+    let s256 = repeat_byte('a', 256)
+    let e256 = msgpack.encode(s256)
+    assert(e256[0] == 0xda && e256[1] == 0x01 && e256[2] == 0x00 && e256.bytes == 259)
+    assert((msgpack.decode(e256) ! panic(E.message)).str == s256)
+
+    let s65535 = repeat_byte('b', 65535)
+    let e65535 = msgpack.encode(s65535)
+    assert(e65535[0] == 0xda && e65535[1] == 0xff && e65535[2] == 0xff && e65535.bytes == 65538)
+    assert((msgpack.decode(e65535) ! panic(E.message)).str == s65535)
+
+    // str32: 65536
+    let s65536 = repeat_byte('c', 65536)
+    let e65536 = msgpack.encode(s65536)
+    assert(e65536[0] == 0xdb && e65536[1] == 0x00 && e65536[2] == 0x01 && e65536[3] == 0x00 && e65536[4] == 0x00)
+    assert(e65536.bytes == 65541)
+    assert((msgpack.decode(e65536) ! panic(E.message)).str == s65536)
+
+    // UTF-8 multibyte
+    let utf8 = "héllo 世界 🚀"
+    let eu = msgpack.encode(utf8)
+    let du = msgpack.decode(eu) ! panic(E.message)
+    assert(du.is_str && du.str == utf8)
+}
+
+test "Binary wire boundaries: bin8, bin16, bin32" {
+    // bin8: 0, 4 (with NULs), 255
+    let b0 = msgpack.Value.from_bin("")
+    assert(to_hex(msgpack.encode(b0)) == "c400")
+    let d0 = msgpack.decode(from_hex("c400")) ! panic(E.message)
+    assert(d0.is_bin && d0.bin == "" && d0.length == 0)
+
+    let raw = from_hex("00ff00fe")
+    let b4 = msgpack.Value.from_bin(raw)
+    assert(to_hex(msgpack.encode(b4)) == "c40400ff00fe")
+    let d4 = msgpack.decode(from_hex("c40400ff00fe")) ! panic(E.message)
+    assert(d4.is_bin && d4.bin == raw)
+
+    let b255 = msgpack.Value.from_bin(repeat_byte(0xab, 255))
+    let e255 = msgpack.encode(b255)
+    assert(e255[0] == 0xc4 && e255[1] == 0xff && e255.bytes == 257)
+    assert((msgpack.decode(e255) ! panic(E.message)) == b255)
+
+    // bin16: 256, 65535
+    let b256 = msgpack.Value.from_bin(repeat_byte(0xcd, 256))
+    let e256 = msgpack.encode(b256)
+    assert(e256[0] == 0xc5 && e256[1] == 0x01 && e256[2] == 0x00 && e256.bytes == 259)
+    assert((msgpack.decode(e256) ! panic(E.message)) == b256)
+
+    // bin32: 65536
+    let b65536 = msgpack.Value.from_bin(repeat_byte(0xef, 65536))
+    let e65536 = msgpack.encode(b65536)
+    assert(e65536[0] == 0xc6 && e65536[1] == 0x00 && e65536[2] == 0x01 && e65536[3] == 0x00 && e65536[4] == 0x00)
+    assert(e65536.bytes == 65541)
+    assert((msgpack.decode(e65536) ! panic(E.message)) == b65536)
+}
+
+test "Array wire boundaries: fixarray, array16, array32" {
+    // fixarray: 0, 15
+    assert(to_hex(msgpack.encode(Array[int]{})) == "90")
+
+    let a15 = Array[int]{}
+    let i: int = 0
+    while i < 15 { a15.append(i); i++ }
+    let e15 = msgpack.encode(a15)
+    assert(e15[0] == 0x9f && e15.bytes == 16)
+    let d15 = msgpack.decode(e15) ! panic(E.message)
+    assert(d15.is_array && d15.length == 15 && d15[14].int == 14)
+
+    // array16: 16
+    let a16 = Array[int]{}
+    i = 0
+    while i < 16 { a16.append(1); i++ }
+    let e16 = msgpack.encode(a16)
+    assert(e16[0] == 0xdc && e16[1] == 0x00 && e16[2] == 0x10 && e16.bytes == 19)
+    let d16 = msgpack.decode(e16) ! panic(E.message)
+    assert(d16.is_array && d16.length == 16)
+
+    // array32: 65536
+    let a65536 = Array[u8].new(65536)
+    let j: uint = 0
+    while j < 65536 { a65536.append(0); j++ }
+    let e65536 = msgpack.encode(a65536)
+    assert(e65536[0] == 0xdd && e65536[1] == 0x00 && e65536[2] == 0x01 && e65536[3] == 0x00 && e65536[4] == 0x00)
+    assert(e65536.bytes == 65541)
+    let d65536 = msgpack.decode(e65536) ! panic(E.message)
+    assert(d65536.is_array && d65536.length == 65536 && d65536[65535].int == 0)
+}
+
+test "Map wire boundaries: fixmap, map16, map32 and non-string keys" {
+    // fixmap: 0
+    assert(to_hex(msgpack.encode(msgpack.Value.from_entries())) == "80")
+
+    // fixmap: 15
+    let m15 = Array[msgpack.MapEntry]{}
+    let i: i64 = 0
+    while i < 15 {
+        m15.append(msgpack.MapEntry.new(msgpack.Value.from_int(i), msgpack.Value.from_bool(i % 2 == 0)))
+        i++
+    }
+    let e15 = msgpack.encode(msgpack.Value.from_entries(m15))
+    assert(e15[0] == 0x8f)
+    let d15 = msgpack.decode(e15) ! panic(E.message)
+    assert(d15.is_map && d15.length == 15)
+    assert((d15.get_key(msgpack.Value.from_int(4)) ! panic(E.message)).bool == true)
+    assert((d15.get_key(msgpack.Value.from_int(5)) ! panic(E.message)).bool == false)
+
+    // map16: 16
+    let m16 = Array[msgpack.MapEntry]{}
+    i = 0
+    while i < 16 {
+        m16.append(msgpack.MapEntry.new(msgpack.Value.from_int(i), msgpack.Value.from_int(i)))
+        i++
+    }
+    let e16 = msgpack.encode(msgpack.Value.from_entries(m16))
+    assert(e16[0] == 0xde && e16[1] == 0x00 && e16[2] == 0x10)
+    let d16 = msgpack.decode(e16) ! panic(E.message)
+    assert(d16.is_map && d16.length == 16)
+
+    // map32: 65536
+    let enc = msgpack.Encoder.new(131080)
+    enc.write_map_header(65536)
+    let k: uint = 0
+    while k < 65536 {
+        enc.write_int(0)
+        enc.write_int(1)
+        k++
+    }
+    let raw_map32 = enc.into_string()
+    assert(raw_map32[0] == 0xdf && raw_map32[1] == 0x00 && raw_map32[2] == 0x01 && raw_map32[3] == 0x00 && raw_map32[4] == 0x00)
+    let d_map32 = msgpack.decode(raw_map32) ! panic(E.message)
+    assert(d_map32.is_map && d_map32.length == 65536)
+
+    // Mixed non-string keys preserve exact order
+    let mixed = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_bool(true), msgpack.Value.from_str("yes"))
+        msgpack.MapEntry.new(msgpack.Value.from_bin(from_hex("deadbeef")), msgpack.Value.from_int(99))
+        msgpack.MapEntry.new(msgpack.Value.from_array(Array[msgpack.Value]{ msgpack.Value.from_int(1), msgpack.Value.from_int(2) }), msgpack.Value.from_str("pair"))
+    })
+    let d_mixed = msgpack.decode(msgpack.encode(mixed)) ! panic(E.message)
+    assert(d_mixed == mixed)
+    assert((d_mixed.get_key(msgpack.Value.from_bool(true)) ! panic(E.message)).str == "yes")
+    assert((d_mixed.get_key(msgpack.Value.from_bin(from_hex("deadbeef"))) ! panic(E.message)).int == 99)
+    assert((d_mixed.get_key(msgpack.Value.from_array(Array[msgpack.Value]{ msgpack.Value.from_int(1), msgpack.Value.from_int(2) })) ! panic(E.message)).str == "pair")
+}

@@ -1,0 +1,218 @@
+use msgpack
+use valk.io
+use valk.time
+
+class CountingWriter is io.Writer {
+    + buf: ByteBuffer (.new())
+    + writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.writes++
+        return this.buf.write(data)
+    }
+}
+
+test "Ext formats: fixext 1/2/4/8/16 and ext 8/16/32" {
+    // fixext 1 (0xd4)
+    let x1 = msgpack.Value.from_ext(7, from_hex("aa"))
+    assert(to_hex(msgpack.encode(x1)) == "d407aa")
+    let dx1 = msgpack.decode(msgpack.encode(x1)) ! panic(E.message)
+    assert(dx1.is_ext && dx1.ext.type == 7 && to_hex(dx1.ext.data) == "aa")
+
+    // fixext 2 (0xd5)
+    let x2 = msgpack.Value.from_ext(-2, from_hex("1122"))
+    assert(to_hex(msgpack.encode(x2)) == "d5fe1122")
+    assert((msgpack.decode(msgpack.encode(x2)) ! panic(E.message)) == x2)
+
+    // fixext 4 (0xd6)
+    let x4 = msgpack.Value.from_ext(127, from_hex("01020304"))
+    assert(to_hex(msgpack.encode(x4)) == "d67f01020304")
+    assert((msgpack.decode(msgpack.encode(x4)) ! panic(E.message)) == x4)
+
+    // fixext 8 (0xd7)
+    let x8 = msgpack.Value.from_ext(-128, from_hex("0102030405060708"))
+    assert(to_hex(msgpack.encode(x8)) == "d7800102030405060708")
+    assert((msgpack.decode(msgpack.encode(x8)) ! panic(E.message)) == x8)
+
+    // fixext 16 (0xd8)
+    let x16 = msgpack.Value.from_ext(0, repeat_byte(0x55, 16))
+    let e16 = msgpack.encode(x16)
+    assert(e16[0] == 0xd8 && e16[1] == 0x00 && e16.bytes == 18)
+    assert((msgpack.decode(e16) ! panic(E.message)) == x16)
+
+    // ext 8 (0xc7): lengths 0, 3, 255
+    let x0 = msgpack.Value.from_ext(1, "")
+    assert(to_hex(msgpack.encode(x0)) == "c70001")
+    assert((msgpack.decode(msgpack.encode(x0)) ! panic(E.message)) == x0)
+
+    let x3 = msgpack.Value.from_ext(2, from_hex("aabbcc"))
+    assert(to_hex(msgpack.encode(x3)) == "c70302aabbcc")
+    assert((msgpack.decode(msgpack.encode(x3)) ! panic(E.message)) == x3)
+
+    let x255 = msgpack.Value.from_ext(3, repeat_byte(0x11, 255))
+    let e255 = msgpack.encode(x255)
+    assert(e255[0] == 0xc7 && e255[1] == 0xff && e255[2] == 3 && e255.bytes == 258)
+    assert((msgpack.decode(e255) ! panic(E.message)) == x255)
+
+    // ext 16 (0xc8): length 256
+    let x256 = msgpack.Value.from_ext(4, repeat_byte(0x22, 256))
+    let e256 = msgpack.encode(x256)
+    assert(e256[0] == 0xc8 && e256[1] == 0x01 && e256[2] == 0x00 && e256[3] == 4 && e256.bytes == 260)
+    assert((msgpack.decode(e256) ! panic(E.message)) == x256)
+
+    // ext 32 (0xc9): length 65536
+    let x65536 = msgpack.Value.from_ext(5, repeat_byte(0x33, 65536))
+    let e65536 = msgpack.encode(x65536)
+    assert(e65536[0] == 0xc9 && e65536[1] == 0x00 && e65536[2] == 0x01 && e65536[3] == 0x00 && e65536[4] == 0x00 && e65536[5] == 5)
+    assert(e65536.bytes == 65542)
+    assert((msgpack.decode(e65536) ! panic(E.message)) == x65536)
+}
+
+test "Timestamp ext -1: 32-bit, 64-bit, and 96-bit formats" {
+    // Timestamp 32: epoch 0 -> d6 ff 00000000
+    let ts0 = msgpack.Timestamp.new(0, 0) ! panic(E.message)
+    let e0 = msgpack.encode(ts0)
+    assert(to_hex(e0) == "d6ff00000000")
+    let v0 = msgpack.decode(e0) ! panic(E.message)
+    assert(v0.is_timestamp)
+    assert((v0.timestamp_value() ! panic(E.message)) == ts0)
+
+    // Timestamp 32: max u32 seconds
+    let ts32_max = msgpack.Timestamp.new(0xffffffff, 0) ! panic(E.message)
+    let e32_max = msgpack.encode(ts32_max)
+    assert(to_hex(e32_max) == "d6ffffffffff")
+    assert((msgpack.decode_to[msgpack.Timestamp](e32_max) ! panic(E.message)) == ts32_max)
+
+    // Timestamp 64: seconds with nanoseconds
+    let ts64 = msgpack.Timestamp.new(1, 500_000_000) ! panic(E.message)
+    let e64 = msgpack.encode(ts64)
+    assert(e64[0] == 0xd7 && e64[1] == 0xff && e64.bytes == 10)
+    assert((msgpack.decode_to[msgpack.Timestamp](e64) ! panic(E.message)) == ts64)
+
+    // Timestamp 64: 34-bit seconds max (0x3ffffffff) and max nanos (999_999_999)
+    let ts64_max = msgpack.Timestamp.new(0x3ffffffff, 999_999_999) ! panic(E.message)
+    let e64_max = msgpack.encode(ts64_max)
+    assert(e64_max[0] == 0xd7 && e64_max[1] == 0xff && e64_max.bytes == 10)
+    assert((msgpack.decode_to[msgpack.Timestamp](e64_max) ! panic(E.message)) == ts64_max)
+
+    // Timestamp 64: seconds > u32 max with 0 nanos still uses 64-bit
+    let ts64_big_sec = msgpack.Timestamp.new(0x100000000, 0) ! panic(E.message)
+    let e64_big = msgpack.encode(ts64_big_sec)
+    assert(e64_big[0] == 0xd7 && e64_big[1] == 0xff && e64_big.bytes == 10)
+    assert((msgpack.decode_to[msgpack.Timestamp](e64_big) ! panic(E.message)) == ts64_big_sec)
+
+    // Timestamp 96: negative seconds (1969-12-31T23:59:59.500Z)
+    let ts96_neg = msgpack.Timestamp.new(-1, 500_000_000) ! panic(E.message)
+    let e96_neg = msgpack.encode(ts96_neg)
+    assert(e96_neg[0] == 0xc7 && e96_neg[1] == 12 && e96_neg[2] == 0xff && e96_neg.bytes == 15)
+    assert((msgpack.decode_to[msgpack.Timestamp](e96_neg) ! panic(E.message)) == ts96_neg)
+
+    // Timestamp 96: seconds > 34-bit max
+    let ts96_future = msgpack.Timestamp.new(0x400000000, 123_456_789) ! panic(E.message)
+    let e96_future = msgpack.encode(ts96_future)
+    assert(e96_future[0] == 0xc7 && e96_future[1] == 12 && e96_future[2] == 0xff && e96_future.bytes == 15)
+    assert((msgpack.decode_to[msgpack.Timestamp](e96_future) ! panic(E.message)) == ts96_future)
+
+    // Invalid timestamp validation
+    let bad_nanos_failed = false
+    msgpack.Timestamp.new(0, 1_000_000_000) ! {
+        assert(E == .invalid_format)
+        bad_nanos_failed = true
+    }
+    assert(bad_nanos_failed)
+
+    let bad_len_ext = msgpack.Ext.new(-1, from_hex("010203"))
+    let bad_len_failed = false
+    msgpack.Timestamp.from_ext(bad_len_ext) ! {
+        assert(E == .invalid_format)
+        bad_len_failed = true
+    }
+    assert(bad_len_failed)
+
+    // Timestamp64 with nanos > 999_999_999 (all 0xff bytes => nanos = 0x3fffffff > 999_999_999)
+    let bad_ts64 = msgpack.Ext.new(-1, from_hex("ffffffffffffffff"))
+    let bad_ts64_failed = false
+    msgpack.Timestamp.from_ext(bad_ts64) ! {
+        assert(E == .invalid_format)
+        bad_ts64_failed = true
+    }
+    assert(bad_ts64_failed)
+
+    // Timestamp96 with nanos > 999_999_999
+    let bad_ts96 = msgpack.Ext.new(-1, from_hex("3b9aca000000000000000000"))
+    let bad_ts96_failed = false
+    msgpack.Timestamp.from_ext(bad_ts96) ! {
+        assert(E == .invalid_format)
+        bad_ts96_failed = true
+    }
+    assert(bad_ts96_failed)
+}
+
+test "Timestamp <-> time.DateTime round-trip (post-1970 and pre-1970)" {
+    let dt1 = time.DateTime.new(2026, 11, 20, 14, 30, 45, 123_456) ! panic("bad date")
+    let raw1 = msgpack.encode(dt1)
+    let back1 = msgpack.decode_to[time.DateTime](raw1) ! panic(E.message)
+    assert(back1.unix_us() == dt1.unix_us())
+
+    // Pre-1970 with fractional microseconds (negative unix_us)
+    let dt2 = time.DateTime.new(1969, 12, 31, 23, 59, 59, 500_000) ! panic("bad date")
+    let ts2 = msgpack.Timestamp.from_datetime(dt2)
+    assert(ts2.seconds == -1 && ts2.nanoseconds == 500_000_000)
+    let back2 = msgpack.decode_to[time.DateTime](msgpack.encode(dt2)) ! panic(E.message)
+    assert(back2.unix_us() == dt2.unix_us())
+}
+
+test "Streaming encode_into (ByteBuffer and io.Writer) and multi-object Decoder / decode_all" {
+    // encode_into ByteBuffer
+    let buf = ByteBuffer.new()
+    let n1 = msgpack.encode_into(42, buf) ! panic("write failed")
+    let n2 = msgpack.encode_into("hello", buf) ! panic("write failed")
+    let n3 = msgpack.encode_into(true, buf) ! panic("write failed")
+    assert(n1 == 1 && n2 == 6 && n3 == 1)
+    assert(buf.length == 8)
+
+    // encode_into generic io.Writer
+    let cw = CountingWriter {}
+    let nw = msgpack.encode_into(Array[int]{ 1, 2, 3 }, cw) ! panic("write failed")
+    assert(nw == 4 && cw.writes == 1 && to_hex(cw.buf.to_string()) == "93010203")
+
+    // decode_all on concatenated stream
+    let all = msgpack.decode_all(buf) ! panic(E.message)
+    assert(all.length == 3)
+    assert(all[0].int == 42)
+    assert(all[1].str == "hello")
+    assert(all[2].bool == true)
+
+    // decode_all on empty input returns empty array
+    let empty_all = msgpack.decode_all("") ! panic(E.message)
+    assert(empty_all.length == 0)
+
+    // Stateful Decoder
+    let enc = msgpack.Encoder.new()
+    enc.encode(100)
+    enc.encode("stream")
+    enc.encode(Array[int]{ 7, 8 })
+    let stream_bytes = enc.into_string()
+
+    let dec = msgpack.Decoder.new(stream_bytes)
+    assert(!dec.is_eof && dec.remaining == stream_bytes.bytes)
+    let first = dec.decode_to[int]() ! panic(E.message)
+    let second = dec.decode_to[String]() ! panic(E.message)
+    let third = dec.decode_to[Array[int]]() ! panic(E.message)
+    assert(first == 100 && second == "stream" && third.length == 2 && third[0] == 7 && third[1] == 8)
+    assert(dec.is_eof && dec.remaining == 0)
+
+    // Decoding past EOF throws .truncated
+    let eof_err = false
+    dec.decode() ! {
+        assert(E == .truncated)
+        eof_err = true
+    }
+    assert(eof_err)
+
+    // Reset and decode_all via Decoder
+    dec.reset()
+    assert(dec.pos == 0)
+    let again = dec.decode_all() ! panic(E.message)
+    assert(again.length == 3 && dec.is_eof)
+}

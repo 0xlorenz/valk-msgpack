@@ -1,0 +1,15 @@
+/// Maximum container nesting depth permitted when decoding or encoding.
++ value MAX_DEPTH (128)
+
+/// Thrown when decoding or converting MessagePack data fails.
+///
+/// - `truncated`: the input ended before a value or its payload finished.
+/// - `invalid_format`: an invalid format byte (such as `0xc1`) or malformed extension payload was encountered.
+/// - `depth_limit`: containers were nested deeper than the configured depth limit (`MAX_DEPTH`).
+/// - `type_mismatch`: a decoded value cannot be converted to the requested type or overflows its range.
+/// - `trailing_data`: unread bytes remained after decoding a single value.
+/// - `missing_field`: a required field on a target class or struct was absent from the map.
++ error Error (truncated, invalid_format, depth_limit, type_mismatch, trailing_data, missing_field) payload {
+    message: String
+    offset: uint (0)
+}
