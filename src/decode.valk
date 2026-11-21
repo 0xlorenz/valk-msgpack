@@ -7,10 +7,7 @@
     let pos: uint = 0
     let val = decode_next(data, &pos, 0, max_depth) !>
     if pos < data.length {
-        throw .trailing_data {
-            message: "Unexpected trailing bytes after MessagePack value"
-            offset: pos
-        }
+        throw .trailing_data("Unexpected trailing bytes after MessagePack value", pos)
     }
     return val
 }
@@ -125,10 +122,7 @@ fn decode_next(data: local &[u8], pos: local mut &uint, depth: uint, max_depth: 
 
     if tag == 0xc0 : return Value.nil()
     if tag == 0xc1 {
-        throw .invalid_format {
-            message: "Invalid MessagePack format byte 0xc1"
-            offset: start
-        }
+        throw .invalid_format("Invalid MessagePack format byte 0xc1", start)
     }
     if tag == 0xc2 : return Value.from_bool(false)
     if tag == 0xc3 : return Value.from_bool(true)
@@ -249,26 +243,17 @@ fn decode_next(data: local &[u8], pos: local mut &uint, depth: uint, max_depth: 
         return decode_map(data, pos, count.to(uint), depth, max_depth, start) !>
     }
 
-    throw .invalid_format {
-        message: "Unknown MessagePack format byte"
-        offset: start
-    }
+    throw .invalid_format("Unknown MessagePack format byte", start)
 }
 
 fn decode_array(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, max_depth: uint, start: uint) Value !Error {
     if depth >= max_depth {
-        throw .depth_limit {
-            message: "Maximum container nesting depth exceeded"
-            offset: start
-        }
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
     // Every element consumes at least 1 byte
     let remain = data.length - pos[0]
     if count > remain {
-        throw .truncated {
-            message: "Unexpected end of input while decoding array"
-            offset: pos[0]
-        }
+        throw .truncated("Unexpected end of input while decoding array", pos[0])
     }
     let items = Array[Value].new(count)
     let i: uint = 0
@@ -281,18 +266,12 @@ fn decode_array(data: local &[u8], pos: local mut &uint, count: uint, depth: uin
 
 fn decode_map(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, max_depth: uint, start: uint) Value !Error {
     if depth >= max_depth {
-        throw .depth_limit {
-            message: "Maximum container nesting depth exceeded"
-            offset: start
-        }
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
     // Every map entry consumes at least 2 bytes (key + value)
     let remain = data.length - pos[0]
     if count > remain / 2 {
-        throw .truncated {
-            message: "Unexpected end of input while decoding map"
-            offset: pos[0]
-        }
+        throw .truncated("Unexpected end of input while decoding map", pos[0])
     }
     let entries = Array[MapEntry].new(count)
     let i: uint = 0
@@ -314,12 +293,9 @@ fn decode_ext(data: local &[u8], pos: local mut &uint, len: uint) Value !Error {
 fn read_u8(data: local &[u8], pos: local mut &uint) u8 !Error {
     let p = pos[0]
     if p >= data.length {
-        throw .truncated {
-            message: "Unexpected end of input"
-            offset: p
-        }
+        throw .truncated("Unexpected end of input", p)
     }
-    let b = data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }
+    let b = data.get(p) ! throw .truncated("Unexpected end of input", p)
     pos[0] = p + 1
     return b
 }
@@ -327,13 +303,10 @@ fn read_u8(data: local &[u8], pos: local mut &uint) u8 !Error {
 fn read_u16_be(data: local &[u8], pos: local mut &uint) u16 !Error {
     let p = pos[0]
     if data.length - p < 2 {
-        throw .truncated {
-            message: "Unexpected end of input while reading 16-bit value"
-            offset: p
-        }
+        throw .truncated("Unexpected end of input while reading 16-bit value", p)
     }
-    let b0 = (data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u16)
-    let b1 = (data.get(p + 1) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u16)
+    let b0 = (data.get(p) ! throw .truncated("Unexpected end of input", p)).to(u16)
+    let b1 = (data.get(p + 1) ! throw .truncated("Unexpected end of input", p)).to(u16)
     pos[0] = p + 2
     return (b0 << 8) | b1
 }
@@ -341,15 +314,12 @@ fn read_u16_be(data: local &[u8], pos: local mut &uint) u16 !Error {
 fn read_u32_be(data: local &[u8], pos: local mut &uint) u32 !Error {
     let p = pos[0]
     if data.length - p < 4 {
-        throw .truncated {
-            message: "Unexpected end of input while reading 32-bit value"
-            offset: p
-        }
+        throw .truncated("Unexpected end of input while reading 32-bit value", p)
     }
-    let b0 = (data.get(p) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
-    let b1 = (data.get(p + 1) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
-    let b2 = (data.get(p + 2) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
-    let b3 = (data.get(p + 3) ! throw .truncated { message: "Unexpected end of input", offset: p }).to(u32)
+    let b0 = (data.get(p) ! throw .truncated("Unexpected end of input", p)).to(u32)
+    let b1 = (data.get(p + 1) ! throw .truncated("Unexpected end of input", p)).to(u32)
+    let b2 = (data.get(p + 2) ! throw .truncated("Unexpected end of input", p)).to(u32)
+    let b3 = (data.get(p + 3) ! throw .truncated("Unexpected end of input", p)).to(u32)
     pos[0] = p + 4
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
@@ -357,10 +327,7 @@ fn read_u32_be(data: local &[u8], pos: local mut &uint) u32 !Error {
 fn read_u64_be(data: local &[u8], pos: local mut &uint) u64 !Error {
     let p = pos[0]
     if data.length - p < 8 {
-        throw .truncated {
-            message: "Unexpected end of input while reading 64-bit value"
-            offset: p
-        }
+        throw .truncated("Unexpected end of input while reading 64-bit value", p)
     }
     let hi = (read_u32_be(data, pos) !>).to(u64)
     let lo = (read_u32_be(data, pos) !>).to(u64)
@@ -370,10 +337,7 @@ fn read_u64_be(data: local &[u8], pos: local mut &uint) u64 !Error {
 fn read_string_bytes(data: local &[u8], pos: local mut &uint, len: uint) String !Error {
     let p = pos[0]
     if len > data.length - p {
-        throw .truncated {
-            message: "Unexpected end of input while reading payload bytes"
-            offset: p
-        }
+        throw .truncated("Unexpected end of input while reading payload bytes", p)
     }
     let slice = data.view(p, len)
     pos[0] = p + len

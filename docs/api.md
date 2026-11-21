@@ -16,13 +16,6 @@ Namespaces: [main](#main)
 + value TIMESTAMP_EXT_TYPE (-1)
 ```
 
-## Errors for 'main'
-
-```js
-// Thrown when decoding or converting MessagePack data fails.
-+ error Error (truncated, invalid_format, depth_limit, type_mismatch, trailing_data, missing_field) payload { message: String, offset: uint (0) }
-```
-
 ## Enums for 'main'
 
 ```js
@@ -137,6 +130,22 @@ Namespaces: [main](#main)
     + fn write_timestamp(ts: Timestamp) void
     // Writes an unsigned 64-bit integer in shortest MessagePack form.
     + fn write_uint(v: u64) void
+}
+```
+
+```js
+// Thrown when decoding or converting MessagePack data fails.
++ union Error {
+    truncated(String, uint)
+    invalid_format(String, uint)
+    depth_limit(String, uint)
+    type_mismatch(String)
+    trailing_data(String, uint)
+    missing_field(String)
+
+    + get message: String
+    + get offset: uint
+    + fn to_string() String
 }
 ```
 

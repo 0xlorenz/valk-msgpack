@@ -2,10 +2,10 @@
 
 Pure-[Valk](https://valk-lang.dev) MessagePack encoder and decoder implementing the full
 [MessagePack specification](https://github.com/msgpack/msgpack/blob/master/spec.md), with
-typed class/struct serialization powered by Valk 0.8.10 `$tag` reflection. No C or OS-package
+typed class/struct serialization powered by Valk `$tag` reflection. No C or OS-package
 dependencies.
 
-Requires Valk 0.8.10 or newer.
+Requires Valk 0.9.1 or newer.
 
 ## Install
 
@@ -62,7 +62,7 @@ typed value into a `Value` with `msgpack.from(x)`.
 
 ## Field Tags & Custom Hooks
 
-Classes and structs support Valk 0.8.10 field tags (both `$tag(...)` and backtick syntax):
+Classes and structs support Valk field tags (both `$tag(...)` and backtick syntax):
 
 - `$tag(msgpack: "name")` / `` `msgpack: "name"` ``: renames the MessagePack map key.
 - `$tag(msgpack: "-")`: skips the field on encode and uses its default value on decode.

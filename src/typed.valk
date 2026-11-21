@@ -248,18 +248,18 @@ extend Value {
         each T.$nonnull.items() as item {
             if item.to(i64) == number : return item
         }
-        throw .type_mismatch { message: "Integer does not match any enum variant" }
+        throw .type_mismatch("Integer does not match any enum variant")
         #elif T.$is_integer
         #if T.$is_signed
         let number = this.int_value() !>
         if !signed_fits[T](number) {
-            throw .type_mismatch { message: "Integer out of range for target signed type" }
+            throw .type_mismatch("Integer out of range for target signed type")
         }
         return number.to(T)
         #else
         let number = this.uint_value() !>
         if !unsigned_fits[T](number) {
-            throw .type_mismatch { message: "Integer out of range for target unsigned type" }
+            throw .type_mismatch("Integer out of range for target unsigned type")
         }
         return number.to(T)
         #end
@@ -295,7 +295,7 @@ extend Value {
                 return field.to_type[prop]() !>
                 #else
                 let key = prop.$tag("msgpack", prop.name)
-                let field = source.get(key) ! throw .missing_field { message: "Missing required field '" + key + "'" }
+                let field = source.get(key) ! throw .missing_field("Missing required field '" + key + "'")
                 return field.to_type[prop]() !>
                 #end
             }

@@ -75,9 +75,9 @@ class CustomHookType {
         let text = value.str_value() !>
         let parts = text.split(":")
         if parts.length != 2 {
-            throw .type_mismatch { message: "Expected code:num" }
+            throw .type_mismatch("Expected code:num")
         }
-        let n = parts[1].to_int() ! throw .type_mismatch { message: "Invalid integer in custom hook" }
+        let n = parts[1].to_int() ! throw .type_mismatch("Invalid integer in custom hook")
         return CustomHookType { code: parts[0], num: n }
     }
 }
@@ -153,7 +153,7 @@ test "Typed integer and float range overflow checks" {
     // 256 -> u8 throws .type_mismatch
     let u8_over = false
     msgpack.decode_to[u8](msgpack.encode(256)) ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         u8_over = true
     }
     assert(u8_over)
@@ -161,7 +161,7 @@ test "Typed integer and float range overflow checks" {
     // -1 -> u8 throws .type_mismatch
     let u8_neg = false
     msgpack.decode_to[u8](msgpack.encode(-1)) ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         u8_neg = true
     }
     assert(u8_neg)
@@ -169,7 +169,7 @@ test "Typed integer and float range overflow checks" {
     // 128 -> i8 throws .type_mismatch
     let i8_over = false
     msgpack.decode_to[i8](msgpack.encode(128)) ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         i8_over = true
     }
     assert(i8_over)
@@ -177,7 +177,7 @@ test "Typed integer and float range overflow checks" {
     // 1e300 -> f32 throws .type_mismatch
     let f32_over = false
     msgpack.decode_to[f32](msgpack.encode(1e300)) ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         f32_over = true
     }
     assert(f32_over)
@@ -312,7 +312,7 @@ test "Structs, nested classes, enums, Binary, Ext, Timestamp, generics" {
     // Invalid enum value throws .type_mismatch
     let bad_enum = false
     msgpack.decode_to[Status](msgpack.encode(99)) ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         bad_enum = true
     }
     assert(bad_enum)
@@ -326,7 +326,7 @@ test "Missing required field, unknown fields ignored, and wrong field type" {
     })
     let missing_err = false
     partial.to_type[Profile]() ! {
-        assert(E == .missing_field)
+        assert(is_missing_field(E))
         missing_err = true
     }
     assert(missing_err)
@@ -347,7 +347,7 @@ test "Missing required field, unknown fields ignored, and wrong field type" {
     })
     let wrong_err = false
     wrong.to_type[Profile]() ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         wrong_err = true
     }
     assert(wrong_err)

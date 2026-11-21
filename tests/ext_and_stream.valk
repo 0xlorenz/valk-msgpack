@@ -116,7 +116,7 @@ test "Timestamp ext -1: 32-bit, 64-bit, and 96-bit formats" {
     // Invalid timestamp validation
     let bad_nanos_failed = false
     msgpack.Timestamp.new(0, 1_000_000_000) ! {
-        assert(E == .invalid_format)
+        assert(is_invalid_format(E))
         bad_nanos_failed = true
     }
     assert(bad_nanos_failed)
@@ -124,7 +124,7 @@ test "Timestamp ext -1: 32-bit, 64-bit, and 96-bit formats" {
     let bad_len_ext = msgpack.Ext.new(-1, from_hex("010203"))
     let bad_len_failed = false
     msgpack.Timestamp.from_ext(bad_len_ext) ! {
-        assert(E == .invalid_format)
+        assert(is_invalid_format(E))
         bad_len_failed = true
     }
     assert(bad_len_failed)
@@ -133,7 +133,7 @@ test "Timestamp ext -1: 32-bit, 64-bit, and 96-bit formats" {
     let bad_ts64 = msgpack.Ext.new(-1, from_hex("ffffffffffffffff"))
     let bad_ts64_failed = false
     msgpack.Timestamp.from_ext(bad_ts64) ! {
-        assert(E == .invalid_format)
+        assert(is_invalid_format(E))
         bad_ts64_failed = true
     }
     assert(bad_ts64_failed)
@@ -142,7 +142,7 @@ test "Timestamp ext -1: 32-bit, 64-bit, and 96-bit formats" {
     let bad_ts96 = msgpack.Ext.new(-1, from_hex("3b9aca000000000000000000"))
     let bad_ts96_failed = false
     msgpack.Timestamp.from_ext(bad_ts96) ! {
-        assert(E == .invalid_format)
+        assert(is_invalid_format(E))
         bad_ts96_failed = true
     }
     assert(bad_ts96_failed)
@@ -205,7 +205,7 @@ test "Streaming encode_into (ByteBuffer and io.Writer) and multi-object Decoder 
     // Decoding past EOF throws .truncated
     let eof_err = false
     dec.decode() ! {
-        assert(E == .truncated)
+        assert(is_truncated(E))
         eof_err = true
     }
     assert(eof_err)

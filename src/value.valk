@@ -97,7 +97,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Creates a validated `Timestamp`, throwing `.invalid_format` if `nanoseconds > 999_999_999`.
     + static fn new(seconds: i64, nanoseconds: u32 (0)) Timestamp !Error {
         if nanoseconds > MAX_TIMESTAMP_NANOS {
-            throw .invalid_format { message: "Timestamp nanoseconds must be <= 999999999" }
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
         }
         return Timestamp {
             seconds: seconds
@@ -108,7 +108,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Decodes a `Timestamp` from a MessagePack `Ext` (must have `type == -1` and 4, 8, or 12 bytes).
     + static fn from_ext(ext: Ext) Timestamp !Error {
         if ext.type != TIMESTAMP_EXT_TYPE {
-            throw .type_mismatch { message: "Expected timestamp ext type -1" }
+            throw .type_mismatch("Expected timestamp ext type -1")
         }
         let data = ext.data
         let len = data.bytes
@@ -120,7 +120,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
             let packed = read_be_u64(data, 0)
             let nanos = (packed >> 34).to(u32)
             if nanos > MAX_TIMESTAMP_NANOS {
-                throw .invalid_format { message: "Timestamp64 nanoseconds exceed 999999999" }
+                throw .invalid_format("Timestamp64 nanoseconds exceed 999999999", 0)
             }
             let secs = (packed & 0x00000003ffffffff).to(i64)
             return Timestamp { seconds: secs, nanoseconds: nanos }
@@ -128,12 +128,12 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         if len == 12 {
             let nanos = read_be_u32(data, 0)
             if nanos > MAX_TIMESTAMP_NANOS {
-                throw .invalid_format { message: "Timestamp96 nanoseconds exceed 999999999" }
+                throw .invalid_format("Timestamp96 nanoseconds exceed 999999999", 0)
             }
             let secs = read_be_u64(data, 4).to(i64)
             return Timestamp { seconds: secs, nanoseconds: nanos }
         }
-        throw .invalid_format { message: "Invalid timestamp ext length: expected 4, 8, or 12 bytes" }
+        throw .invalid_format("Invalid timestamp ext length: expected 4, 8, or 12 bytes", 0)
     }
 
     /// Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
@@ -174,10 +174,10 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Converts this `Timestamp` to a UTC `time.DateTime` (truncated to microseconds).
     + fn to_datetime() time.DateTime !Error {
         if this.seconds > 9_223_372_036_854 || this.seconds < -9_223_372_036_854 {
-            throw .type_mismatch { message: "Timestamp out of DateTime range" }
+            throw .type_mismatch("Timestamp out of DateTime range")
         }
         let us = this.seconds * 1_000_000 + (this.nanoseconds / 1000).to(i64)
-        return time.DateTime.from_unix_us(us.to(int)) ! throw .type_mismatch { message: "Timestamp out of DateTime range" }
+        return time.DateTime.from_unix_us(us.to(int)) ! throw .type_mismatch("Timestamp out of DateTime range")
     }
 
     /// Returns true when both timestamps represent the exact same instant.
@@ -363,7 +363,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Returns the boolean held, throwing `.type_mismatch` otherwise.
     + fn bool_value() bool !Error {
         if this.kind != Kind.bool {
-            throw .type_mismatch { message: "Expected bool, got " + this.kind_name() }
+            throw .type_mismatch("Expected bool, got " + this.kind_name())
         }
         return this.bool_val
     }
@@ -378,11 +378,11 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         if this.kind == Kind.int : return this.int_val
         if this.kind == Kind.uint {
             if this.uint_val > i64.$max.to(u64) {
-                throw .type_mismatch { message: "Unsigned integer exceeds i64 maximum" }
+                throw .type_mismatch("Unsigned integer exceeds i64 maximum")
             }
             return this.uint_val.to(i64)
         }
-        throw .type_mismatch { message: "Expected integer, got " + this.kind_name() }
+        throw .type_mismatch("Expected integer, got " + this.kind_name())
     }
 
     /// Returns the integer held as `u64`, or `0` when negative or not an integer.
@@ -395,11 +395,11 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         if this.kind == Kind.uint : return this.uint_val
         if this.kind == Kind.int {
             if this.int_val < 0 {
-                throw .type_mismatch { message: "Negative integer cannot convert to unsigned" }
+                throw .type_mismatch("Negative integer cannot convert to unsigned")
             }
             return this.int_val.to(u64)
         }
-        throw .type_mismatch { message: "Expected unsigned integer, got " + this.kind_name() }
+        throw .type_mismatch("Expected unsigned integer, got " + this.kind_name())
     }
 
     /// Returns the number held as `f64`, or `0.0` when not a number.
@@ -412,7 +412,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         if this.kind == Kind.float : return this.float_val
         if this.kind == Kind.int : return this.int_val.to(f64)
         if this.kind == Kind.uint : return this.uint_val.to(f64)
-        throw .type_mismatch { message: "Expected float, got " + this.kind_name() }
+        throw .type_mismatch("Expected float, got " + this.kind_name())
     }
 
     /// Returns the number held as `f32`, or `0.0` when not a number.
@@ -428,7 +428,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         }
         if this.kind == Kind.int : return f64_to_f32_checked(this.int_val.to(f64)) !>
         if this.kind == Kind.uint : return f64_to_f32_checked(this.uint_val.to(f64)) !>
-        throw .type_mismatch { message: "Expected float32, got " + this.kind_name() }
+        throw .type_mismatch("Expected float32, got " + this.kind_name())
     }
 
     /// Returns the UTF-8 string held, or `""` when not a string.
@@ -444,7 +444,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Returns the UTF-8 string held, throwing `.type_mismatch` otherwise.
     + fn str_value() String !Error {
         if this.kind != Kind.str {
-            throw .type_mismatch { message: "Expected str, got " + this.kind_name() }
+            throw .type_mismatch("Expected str, got " + this.kind_name())
         }
         return this.str_val
     }
@@ -457,7 +457,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Returns the binary bytes held, throwing `.type_mismatch` otherwise.
     + fn bin_value() String !Error {
         if this.kind != Kind.bin {
-            throw .type_mismatch { message: "Expected bin, got " + this.kind_name() }
+            throw .type_mismatch("Expected bin, got " + this.kind_name())
         }
         return this.str_val
     }
@@ -473,7 +473,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     + fn array_value() Array[Value] !Error {
         let arr = this.array_val
         if this.kind != Kind.array || !isset(arr) {
-            throw .type_mismatch { message: "Expected array, got " + this.kind_name() }
+            throw .type_mismatch("Expected array, got " + this.kind_name())
         }
         return arr
     }
@@ -489,7 +489,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     + fn entries_value() Array[MapEntry] !Error {
         let items = this.entries_val
         if this.kind != Kind.map || !isset(items) {
-            throw .type_mismatch { message: "Expected map, got " + this.kind_name() }
+            throw .type_mismatch("Expected map, got " + this.kind_name())
         }
         return items
     }
@@ -511,7 +511,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     + fn map_value() Map[Value] !Error {
         let items = this.entries_val
         if this.kind != Kind.map || !isset(items) {
-            throw .type_mismatch { message: "Expected map, got " + this.kind_name() }
+            throw .type_mismatch("Expected map, got " + this.kind_name())
         }
         let out = Map[Value]{}
         each items as entry {
@@ -531,7 +531,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Returns the extension value held, throwing `.type_mismatch` otherwise.
     + fn ext_value() Ext !Error {
         if this.kind != Kind.ext {
-            throw .type_mismatch { message: "Expected ext, got " + this.kind_name() }
+            throw .type_mismatch("Expected ext, got " + this.kind_name())
         }
         return Ext { type: this.ext_type_val, data: this.str_val }
     }
@@ -601,7 +601,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
             }
         }
         if isset(found) : return found
-        throw .missing_field { message: "Key not found in map" }
+        throw .missing_field("Key not found in map")
     }
 
     /// Returns true when this value is a map containing string key `key`.
@@ -682,7 +682,7 @@ fn f64_to_f32_checked(value: f64) f32 !Error {
     if value == value && (value - value) == 0.0 {
         let check = converted.to(f64) - converted.to(f64)
         if check != check {
-            throw .type_mismatch { message: "Float value overflows f32" }
+            throw .type_mismatch("Float value overflows f32")
         }
     }
     return converted

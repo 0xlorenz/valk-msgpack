@@ -1,10 +1,34 @@
 use msgpack
 
+fn is_truncated(e: msgpack.Error) bool {
+    return match e : bool { .truncated(_, _) => true default => false }
+}
+
+fn is_invalid_format(e: msgpack.Error) bool {
+    return match e : bool { .invalid_format(_, _) => true default => false }
+}
+
+fn is_depth_limit(e: msgpack.Error) bool {
+    return match e : bool { .depth_limit(_, _) => true default => false }
+}
+
+fn is_type_mismatch(e: msgpack.Error) bool {
+    return match e : bool { .type_mismatch(_) => true default => false }
+}
+
+fn is_trailing_data(e: msgpack.Error) bool {
+    return match e : bool { .trailing_data(_, _) => true default => false }
+}
+
+fn is_missing_field(e: msgpack.Error) bool {
+    return match e : bool { .missing_field(_) => true default => false }
+}
+
 test "Empty input, invalid 0xc1, and trailing bytes" {
     // Empty input -> .truncated
     let empty_err = false
     msgpack.decode("") ! {
-        assert(E == .truncated && E.offset == 0)
+        assert(is_truncated(E) && E.offset == 0)
         empty_err = true
     }
     assert(empty_err)
@@ -12,7 +36,7 @@ test "Empty input, invalid 0xc1, and trailing bytes" {
     // Reserved 0xc1 -> .invalid_format
     let c1_err = false
     msgpack.decode(from_hex("c1")) ! {
-        assert(E == .invalid_format && E.offset == 0)
+        assert(is_invalid_format(E) && E.offset == 0)
         c1_err = true
     }
     assert(c1_err)
@@ -20,7 +44,7 @@ test "Empty input, invalid 0xc1, and trailing bytes" {
     // 0xc1 nested inside array reports offset 2
     let nested_c1 = false
     msgpack.decode(from_hex("9201c1")) ! {
-        assert(E == .invalid_format && E.offset == 2)
+        assert(is_invalid_format(E) && E.offset == 2)
         nested_c1 = true
     }
     assert(nested_c1)
@@ -28,7 +52,7 @@ test "Empty input, invalid 0xc1, and trailing bytes" {
     // Trailing bytes -> .trailing_data
     let trailing_err = false
     msgpack.decode(from_hex("0102")) ! {
-        assert(E == .trailing_data && E.offset == 1)
+        assert(is_trailing_data(E) && E.offset == 1)
         trailing_err = true
     }
     assert(trailing_err)
@@ -80,7 +104,7 @@ test "Truncated headers and payloads never panic" {
     each cases as hex_case {
         let got_truncated = false
         msgpack.decode(from_hex(hex_case)) ! {
-            assert(E == .truncated)
+            assert(is_truncated(E))
             got_truncated = true
         }
         assert(got_truncated)
@@ -101,7 +125,7 @@ test "Malicious huge length headers fail fast without OOM" {
     each hostile as hex_case {
         let got_truncated = false
         msgpack.decode(from_hex(hex_case)) ! {
-            assert(E == .truncated)
+            assert(is_truncated(E))
             got_truncated = true
         }
         assert(got_truncated)
@@ -130,7 +154,7 @@ test "Recursion depth limit (MAX_DEPTH = 128)" {
     buf129.write_byte(0x01)
     let hit_array_limit = false
     msgpack.decode(buf129) ! {
-        assert(E == .depth_limit && E.offset == msgpack.MAX_DEPTH)
+        assert(is_depth_limit(E) && E.offset == msgpack.MAX_DEPTH)
         hit_array_limit = true
     }
     assert(hit_array_limit)
@@ -146,7 +170,7 @@ test "Recursion depth limit (MAX_DEPTH = 128)" {
     mbuf.write_byte(0x01)
     let hit_map_limit = false
     msgpack.decode(mbuf) ! {
-        assert(E == .depth_limit)
+        assert(is_depth_limit(E))
         hit_map_limit = true
     }
     assert(hit_map_limit)
@@ -156,7 +180,7 @@ test "Recursion depth limit (MAX_DEPTH = 128)" {
     assert(custom_ok[0][0][0].int == 1)
     let custom_fail = false
     msgpack.decode(from_hex("9191919101"), 3) ! {
-        assert(E == .depth_limit)
+        assert(is_depth_limit(E))
         custom_fail = true
     }
     assert(custom_fail)
@@ -174,7 +198,7 @@ test "Value accessors, type_mismatch checks, and equality" {
     // Negative int -> uint_value throws .type_mismatch
     let neg_uint_err = false
     v_int.uint_value() ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         neg_uint_err = true
     }
     assert(neg_uint_err)
@@ -183,7 +207,7 @@ test "Value accessors, type_mismatch checks, and equality" {
     let big_uint = msgpack.Value.from_uint(u64.$max)
     let big_int_err = false
     big_uint.int_value() ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         big_int_err = true
     }
     assert(big_int_err)
@@ -192,7 +216,7 @@ test "Value accessors, type_mismatch checks, and equality" {
     let huge_f64 = msgpack.Value.from_f64(1e300)
     let f32_err = false
     huge_f64.float32_value() ! {
-        assert(E == .type_mismatch)
+        assert(is_type_mismatch(E))
         f32_err = true
     }
     assert(f32_err)

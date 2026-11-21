@@ -24,24 +24,6 @@ Maximum container nesting depth permitted when decoding or encoding.
 
 Extension type code reserved by the MessagePack specification for timestamps (`-1`).
 
-## Errors for 'main'
-
-```js
-// Thrown when decoding or converting MessagePack data fails.
-+ error Error (truncated, invalid_format, depth_limit, type_mismatch, trailing_data, missing_field) payload { message: String, offset: uint (0) }
-```
-
-### Error
-
-Thrown when decoding or converting MessagePack data fails.
-
-- `truncated`: the input ended before a value or its payload finished.
-- `invalid_format`: an invalid format byte (such as `0xc1`) or malformed extension payload was encountered.
-- `depth_limit`: containers were nested deeper than the configured depth limit (`MAX_DEPTH`).
-- `type_mismatch`: a decoded value cannot be converted to the requested type or overflows its range.
-- `trailing_data`: unread bytes remained after decoding a single value.
-- `missing_field`: a required field on a target class or struct was absent from the map.
-
 ## Enums for 'main'
 
 ```js
@@ -365,6 +347,33 @@ Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
 #### write_uint
 
 Writes an unsigned 64-bit integer in shortest MessagePack form.
+
+```js
+// Thrown when decoding or converting MessagePack data fails.
++ union Error {
+    truncated(String, uint)
+    invalid_format(String, uint)
+    depth_limit(String, uint)
+    type_mismatch(String)
+    trailing_data(String, uint)
+    missing_field(String)
+
+    + get message: String
+    + get offset: uint
+    + fn to_string() String
+}
+```
+
+### Error
+
+Thrown when decoding or converting MessagePack data fails.
+
+- `truncated(message, offset)`: the input ended before a value or its payload finished.
+- `invalid_format(message, offset)`: an invalid format byte (such as `0xc1`) or malformed extension payload was encountered.
+- `depth_limit(message, offset)`: containers were nested deeper than the configured depth limit (`MAX_DEPTH`).
+- `type_mismatch(message)`: a decoded value cannot be converted to the requested type or overflows its range.
+- `trailing_data(message, offset)`: unread bytes remained after decoding a single value.
+- `missing_field(message)`: a required field on a target class or struct was absent from the map.
 
 ```js
 // A MessagePack extension value (`ext`) consisting of a signed 8-bit type code and raw bytes.
