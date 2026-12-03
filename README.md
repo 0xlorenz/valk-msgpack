@@ -2,8 +2,8 @@
 
 Pure-[Valk](https://valk-lang.dev) MessagePack encoder and decoder implementing the full
 [MessagePack specification](https://github.com/msgpack/msgpack/blob/master/spec.md), with
-typed class/struct serialization powered by Valk `$tag` reflection. No C or OS-package
-dependencies.
+direct wire-to-type reflection powered by Valk `$tag`, zero-copy streaming primitives, and
+strict DoS/validation controls. No C or OS-package dependencies.
 
 Requires Valk 0.9.1 or newer.
 
@@ -13,14 +13,20 @@ Requires Valk 0.9.1 or newer.
 vman install github.com/0xlorenz/valk-msgpack
 ```
 
-## Example
+## Quick Start (Simple API)
 
 ```rust
 use msgpack
 
+enum Role : String {
+    admin ("admin")
+    member ("member")
+}
+
 class User {
     id: u64 $tag(msgpack: "user_id")
     name: String `msgpack: "full_name"`
+    role: Role
     secret: String ("hidden") $tag(msgpack: "-")
     bio: ?String (null) $tag(omitempty)
     tags: Array[String] (.{}) $tag(omitempty)
@@ -32,14 +38,64 @@ fn main() {
     let user = User {
         id: 42
         name: "Ada Lovelace"
+        role: Role.admin
         secret: "never-encoded"
         tags: Array[String]{ "math", "valk" }
         created_at: ts
     }
 
     let bytes = msgpack.encode(user)
+    // Direct wire-to-type decoding (no intermediate Value or Map[Value] allocations)
     let decoded = msgpack.decode_to[User](bytes) ! panic(E.message)
     println(decoded.name)
+}
+```
+
+Use `msgpack.try_encode(value)` / `msgpack.try_encode_into(value, writer)` when you prefer
+typed errors instead of `nil` substitution on cyclic references or depth limits.
+
+## High-Performance & Zero-Copy APIs
+
+Alongside the simple APIs, `valk-msgpack` provides safe, zero-copy and buffer-reusing APIs
+for hot paths and streaming protocols:
+
+- **Fixed-slice encoding**: `msgpack.encode_in(value, out_slice)` writes directly into a
+  caller-provided `local mut &[u8]` (such as a stack `[u8 x N]` array) with zero heap
+  allocations for built-in types, throwing `.truncated` if the buffer is too small.
+- **Buffer reuse**: `msgpack.try_encode_buffer(value, buf)`, `Encoder.to_buffer(buf)` with
+  `view()` / `clear()`, and `Decoder.reset_with(bytes)` avoid repeated allocations across
+  frames.
+- **Zero-copy `Decoder` primitives**: `peek_tag()`, `peek_kind()`, `read_nil()`,
+  `read_bool()`, `read_int()`, `read_uint()`, `read_f32()`, `read_f64()`,
+  `read_str_view()` / `read_bin_view()` / `read_ext_view()` (returning `&[u8]` / `ExtView`
+  directly into the source slice), `read_timestamp()`, `read_array_header()`,
+  `read_map_header()`, `skip()`, and `raw_frame()`. All `Decoder` methods are transactional:
+  on any wire, limit, or type error, `pos` is left unchanged.
+- **Zero-allocation validation**: `msgpack.validate(data, options)` and
+  `msgpack.validate_all(data, options)` validate wire framing, UTF-8, and limits without
+  allocating a `Value` tree.
+- **`io.Reader` / `io.Writer` streaming**: `StreamDecoder` (`next()`, `decode()`,
+  `next_to[T]()`, `decode_to[T]()`, `skip()`), `decode_from` / `decode_from_to[T]`, and
+  `encode_into` / `try_encode_into` (handling partial/short writes automatically).
+
+```rust
+// Zero-allocation encoding into a stack buffer
+let buf: [u8 x 256] = { 0... }
+let n = msgpack.encode_in(user, &buf) ! panic(E.message)
+
+// Zero-copy streaming inspection
+let dec = msgpack.Decoder.from_bytes(bytes)
+let fields = dec.read_map_header() ! panic(E.message)
+let i: uint = 0
+while i < fields {
+    let key = dec.read_str_view() ! panic(E.message) // &[u8], no copy
+    if key.equals("full_name") {
+        let name = dec.read_str_view() ! panic(E.message)
+        println(name.to_string())
+    } else {
+        dec.skip() ! panic(E.message) // skip without allocating
+    }
+    i++
 }
 ```
 
@@ -52,51 +108,70 @@ MessagePack type (`nil`, `bool`, `int`, `uint`, `float`, `str`, `bin`, `array`, 
 let val = msgpack.decode(bytes) ! panic(E.message)
 println(val["user_id"].uint)
 println(val["tags"][0].str)
+println(val.to_string()) // cycle-safe human-readable debug format
 
 // Arbitrary non-string map keys are preserved in order
 let item = val.get_key(msgpack.Value.from_int(1)) ! panic(E.message)
+
+// Mutable builder helpers
+let obj = msgpack.Value.from_entries()
+obj.set("ok", msgpack.Value.from_bool(true)) ! panic(E.message)
 ```
 
-Convert a dynamic `Value` into a typed Valk value with `val.to_type[T]()`, or convert any
-typed value into a `Value` with `msgpack.from(x)`.
+Convert a dynamic `Value` into a typed Valk value with `val.to_type[T]()` or
+`val.to_type_with[T](options)`, or convert any typed value directly into a `Value` with
+`msgpack.from(x)`.
 
-## Field Tags & Custom Hooks
+## Field Tags, Supported Types & Custom Hooks
 
 Classes and structs support Valk field tags (both `$tag(...)` and backtick syntax):
 
 - `$tag(msgpack: "name")` / `` `msgpack: "name"` ``: renames the MessagePack map key.
 - `$tag(msgpack: "-")`: skips the field on encode and uses its default value on decode.
-- `$tag(omitempty)`: omits zero, `false`, `null`, empty string/binary, or empty collection
-  values on encode; accepts missing or `nil` values on decode when a default exists.
+- `$tag(omitempty)`: omits zero, `false`, `null`, empty string/binary/`ByteBuffer`, or empty
+  collection values on encode; accepts missing or `nil` values on decode when a default exists.
+
+Built-in typed reflection supports primitives, nullables, signed & unsigned integer enums
+(including `u64` enums `> i64.$max`), `String`-backed enums, `String`, `Binary`, `ByteBuffer`
+(encoded/decoded as MessagePack `bin`), `Ext`, `Timestamp`, `valk.time.DateTime`,
+`valk.json.Value`, `Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`, structs, and classes.
 
 User types can also customize serialization by implementing:
 
 - `to_msgpack() msgpack.Value` or `write_msgpack(out: ByteBuffer)` for encoding.
 - `static fn from_msgpack(value: msgpack.Value) SELF !msgpack.Error` for decoding.
 
-## Wire Format & Features
+## Safety Limits & `DecodeOptions`
 
-- **Shortest-form encoding**: positive/negative fixint, `uint 8/16/32/64`, `int 8/16/32/64`,
-  `float 32/64`, `fixstr`/`str 8/16/32`, `bin 8/16/32`, `fixarray`/`array 16/32`,
-  `fixmap`/`map 16/32`, `fixext 1/2/4/8/16`, and `ext 8/16/32`.
-- **Timestamp extension (`ext` type `-1`)**: full 32-bit, 64-bit, and 96-bit encoding and
-  decoding via `msgpack.Timestamp`, plus automatic conversion for `valk.time.DateTime`.
-- **Streaming & multi-object**: `encode_into(value, writer)` for `ByteBuffer` and any
-  `io.Writer`, `Encoder` for building streams, `Decoder` for reading objects one by one,
-  and `decode_all` for decoding concatenated objects.
-- **Safe decoding**: strict bounds checking before allocating payloads or containers,
-  `0xc1` rejection, trailing-byte detection, and recursion depth limiting (`MAX_DEPTH = 128`).
+All decoders enforce strict bounds checking, capped container pre-allocation (to prevent
+eager OOM on hostile length headers), `0xc1` rejection, trailing-byte detection, and
+recursion depth limiting (`MAX_DEPTH = 128`).
+
+For untrusted inputs, pass `DecodeOptions` to `decode_with`, `decode_all_with`,
+`decode_to_with`, `validate`, `Decoder.new_with`, or `StreamDecoder.new`:
+
+- `max_depth` (default `128`, clamped to `1024`)
+- `max_elements` (default `1_000_000`, `0` = unlimited)
+- `max_string_bytes` (default `64 MiB`, `0` = unlimited)
+- `max_payload_bytes` (default `64 MiB`, `0` = unlimited)
+- `validate_utf8` (RFC 3629 UTF-8 validation for `str` values)
+- `reject_unknown_fields` (strict schema decoding for classes/structs)
+- `reject_duplicate_keys` (rejects duplicate map keys)
+- Presets: `DecodeOptions.strict()` and `DecodeOptions.unlimited()`
 
 ## Errors
 
 `msgpack.Error` reports typed failures with a message and byte `offset`:
 
-- `truncated`: input ended before a value or payload finished.
-- `invalid_format`: invalid format byte (`0xc1`) or malformed timestamp extension.
-- `depth_limit`: container nesting exceeded `MAX_DEPTH`.
-- `type_mismatch`: value cannot be converted to the target type or overflows its range.
-- `trailing_data`: extra bytes remained after decoding a single value.
+- `truncated`: input ended before a value or payload finished, or a fixed output slice was too small.
+- `invalid_format`: invalid format byte (`0xc1`), invalid UTF-8, duplicate key, limit exceeded, or malformed timestamp/extension payload.
+- `depth_limit`: container nesting exceeded the configured depth limit or a cyclic reference was encountered.
+- `type_mismatch`: value cannot be converted to the target type, overflows its range, or contains an unknown field in strict mode.
+- `trailing_data`: extra bytes remained after decoding or validating a single value.
 - `missing_field`: a required field on a target class or struct was absent.
+
+Streaming I/O functions (`StreamDecoder`, `decode_from`, `decode_from_to`, `try_encode_into`)
+throw `msgpack.StreamError` wrapping either `.io(io.IoError)` or `.msgpack(msgpack.Error)`.
 
 ## Documentation
 

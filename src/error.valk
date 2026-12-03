@@ -1,12 +1,26 @@
-/// Maximum container nesting depth permitted when decoding or encoding.
+use valk.io
+
+/// Maximum container nesting depth permitted by default when decoding or encoding.
 + value MAX_DEPTH (128)
 
-/// Thrown when decoding or converting MessagePack data fails.
+/// Hard ceiling on container nesting depth to protect the coroutine stack.
+value MAX_DEPTH_CEILING (1024)
+
+/// Default maximum total elements/values decoded in a single MessagePack payload (`1_000_000`).
++ value DEFAULT_MAX_ELEMENTS (1_000_000)
+
+/// Default maximum byte length for a single MessagePack `str` value (`64 MiB`).
++ value DEFAULT_MAX_STRING_BYTES (64 * 1024 * 1024)
+
+/// Default maximum byte length for a single MessagePack `bin` or `ext` payload (`64 MiB`).
++ value DEFAULT_MAX_PAYLOAD_BYTES (64 * 1024 * 1024)
+
+/// Thrown when decoding, encoding, validating, or converting MessagePack data fails.
 ///
-/// - `truncated(message, offset)`: the input ended before a value or its payload finished.
-/// - `invalid_format(message, offset)`: an invalid format byte (such as `0xc1`) or malformed extension payload was encountered.
-/// - `depth_limit(message, offset)`: containers were nested deeper than the configured depth limit (`MAX_DEPTH`).
-/// - `type_mismatch(message)`: a decoded value cannot be converted to the requested type or overflows its range.
+/// - `truncated(message, offset)`: the input ended before a value or its payload finished, or a fixed output slice was too small.
+/// - `invalid_format(message, offset)`: an invalid format byte (such as `0xc1`), invalid UTF-8, duplicate key, limit violation, or malformed extension payload was encountered.
+/// - `depth_limit(message, offset)`: containers were nested deeper than the configured depth limit (`MAX_DEPTH`), or a cyclic reference was detected.
+/// - `type_mismatch(message)`: a decoded value cannot be converted to the requested type, overflows its range, or has an unknown field in strict mode.
 /// - `trailing_data(message, offset)`: unread bytes remained after decoding a single value.
 /// - `missing_field(message)`: a required field on a target class or struct was absent from the map.
 + union Error {
@@ -41,4 +55,85 @@
     + fn to_string() String $auto {
         return this.message
     }
+}
+
+/// Thrown by streaming I/O APIs (`StreamDecoder`, `decode_from`, `try_encode_into`)
+/// that can fail with either an underlying `io.IoError` or a `msgpack.Error`.
++ union StreamError {
+    /// An underlying I/O read or write error.
+    io(io.IoError)
+    /// A MessagePack wire-format, limit, or type-conversion error.
+    msgpack(Error)
+
+    /// Returns true when the failure originated from the underlying `io.Reader` or `io.Writer`.
+    + get is_io: bool {
+        return match this : bool {
+            .io(_) => true
+            default => false
+        }
+    }
+
+    /// Returns true when the failure is a MessagePack format, limit, or conversion error.
+    + get is_msgpack: bool {
+        return match this : bool {
+            .msgpack(_) => true
+            default => false
+        }
+    }
+
+    /// Human-readable error message.
+    + get message: String {
+        return match this : String {
+            .io(e) => "I/O error: " + e.to_string()
+            .msgpack(e) => e.message
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+/// Configuration options controlling safety limits and validation during decoding.
+///
+/// A limit of `0` for `max_elements`, `max_string_bytes`, or `max_payload_bytes` disables
+/// that limit. `max_depth` is clamped to `1024` to protect the stack.
++ struct DecodeOptions {
+    /// Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
+    + max_depth: uint (MAX_DEPTH)
+    /// Maximum total decoded values/entries across a payload (`0` = unlimited, default `1_000_000`).
+    + max_elements: uint (DEFAULT_MAX_ELEMENTS)
+    /// Maximum byte length allowed for any single `str` value (`0` = unlimited, default `64 MiB`).
+    + max_string_bytes: uint (DEFAULT_MAX_STRING_BYTES)
+    /// Maximum byte length allowed for any single `bin` or `ext` payload (`0` = unlimited, default `64 MiB`).
+    + max_payload_bytes: uint (DEFAULT_MAX_PAYLOAD_BYTES)
+    /// When true, validates that every decoded MessagePack `str` contains valid UTF-8.
+    + validate_utf8: bool (false)
+    /// When true, typed class/struct decoding rejects maps containing unknown fields.
+    + reject_unknown_fields: bool (false)
+    /// When true, map decoding rejects duplicate keys within the same map.
+    + reject_duplicate_keys: bool (false)
+
+    /// Returns options with strict validation enabled (UTF-8, no unknown fields, no duplicate keys).
+    + static fn strict() DecodeOptions {
+        return DecodeOptions {
+            validate_utf8: true
+            reject_unknown_fields: true
+            reject_duplicate_keys: true
+        }
+    }
+
+    /// Returns options with element and payload byte limits disabled (for trusted large inputs).
+    + static fn unlimited() DecodeOptions {
+        return DecodeOptions {
+            max_depth: MAX_DEPTH
+            max_elements: 0
+            max_string_bytes: 0
+            max_payload_bytes: 0
+        }
+    }
+}
+
+fn clamp_depth(max_depth: uint) uint $inline {
+    return max_depth > MAX_DEPTH_CEILING ? MAX_DEPTH_CEILING : max_depth
 }

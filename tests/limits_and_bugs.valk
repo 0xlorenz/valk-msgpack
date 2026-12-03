@@ -1,0 +1,381 @@
+use msgpack
+use valk.json
+
+enum BigFlags : u64 {
+    none (0)
+    high (0x8000000000000000)
+    all (u64.$max)
+}
+
+enum Role : String {
+    admin ("admin")
+    editor ("editor")
+    viewer ("viewer")
+}
+
+class RichModel {
+    role: Role
+    flags: BigFlags
+    opt_role: ?Role (null) $tag(omitempty)
+    opt_flags: ?BigFlags (null) $tag(omitempty)
+    raw_buf: ByteBuffer (.new(0)) $tag(omitempty)
+    required_buf: ByteBuffer
+}
+
+class SmallRecord {
+    a: int
+    b: String ("def") $tag(omitempty)
+}
+
+test "DecodeOptions: max_elements, max_string_bytes, max_payload_bytes, and hostile pre-alloc" {
+    // max_elements prevents heap amplification
+    let arr5 = msgpack.encode(Array[int]{ 1, 2, 3, 4, 5 }) // 1 array + 5 ints = 6 elements
+    let ok6 = msgpack.decode_with(arr5, msgpack.DecodeOptions { max_elements: 6 }) ! panic(E.message)
+    assert(ok6.length == 5)
+    let el_err = false
+    msgpack.decode_with(arr5, msgpack.DecodeOptions { max_elements: 5 }) ! {
+        assert(is_invalid_format(E))
+        el_err = true
+    }
+    assert(el_err)
+
+    // max_elements also enforced in direct decode_to_with
+    let typed_el_err = false
+    msgpack.decode_to_with[Array[int]](arr5, msgpack.DecodeOptions { max_elements: 5 }) ! {
+        assert(is_invalid_format(E))
+        typed_el_err = true
+    }
+    assert(typed_el_err)
+
+    // max_string_bytes
+    let s10 = msgpack.encode("0123456789")
+    let s_ok = msgpack.decode_with(s10, msgpack.DecodeOptions { max_string_bytes: 10 }) ! panic(E.message)
+    assert(s_ok.str == "0123456789")
+    let s_err = false
+    msgpack.decode_with(s10, msgpack.DecodeOptions { max_string_bytes: 9 }) ! {
+        assert(is_invalid_format(E))
+        s_err = true
+    }
+    assert(s_err)
+
+    // max_payload_bytes (bin & ext)
+    let b10 = msgpack.encode(msgpack.Binary.new("0123456789"))
+    let b_err = false
+    msgpack.decode_with(b10, msgpack.DecodeOptions { max_payload_bytes: 9 }) ! {
+        assert(is_invalid_format(E))
+        b_err = true
+    }
+    assert(b_err)
+
+    let e10 = msgpack.encode(msgpack.Ext.new(3, "0123456789"))
+    let e_err = false
+    msgpack.decode_with(e10, msgpack.DecodeOptions { max_payload_bytes: 9 }) ! {
+        assert(is_invalid_format(E))
+        e_err = true
+    }
+    assert(e_err)
+
+    // Hostile large array header claiming 200_000 elements followed by 0xc1 + 200_000 padding bytes
+    // With capped pre-allocation (1024), this fails immediately on element 0 without allocating 200_000 slots
+    let hostile_buf = ByteBuffer.new(200_006)
+    hostile_buf.write_byte(0xdd) // array32
+    hostile_buf.write_u32_be(200_000)
+    hostile_buf.write_byte(0xc1) // invalid first element!
+    hostile_buf.fill(0x00, 199_999)
+    let hostile_err = false
+    msgpack.decode(hostile_buf) ! {
+        assert(is_invalid_format(E) && E.offset == 5)
+        hostile_err = true
+    }
+    assert(hostile_err)
+}
+
+test "DecodeOptions: UTF-8 validation, reject_unknown_fields, and reject_duplicate_keys" {
+    let opts_utf8 = msgpack.DecodeOptions { validate_utf8: true }
+
+    // Valid ASCII & multibyte UTF-8
+    let ok_utf8 = msgpack.decode_with(msgpack.encode("hello 世界 🚀"), opts_utf8) ! panic(E.message)
+    assert(ok_utf8.str == "hello 世界 🚀")
+
+    // Invalid UTF-8 sequences: overlong, surrogate, > U+10FFFF, truncated, bad byte
+    let bad_utf8_cases = Array[String]{
+        from_hex("a2c0af"),       // overlong '/'
+        from_hex("a3eda080"),     // UTF-16 high surrogate U+D800
+        from_hex("a4f4908080"),   // > U+10FFFF
+        from_hex("a1c2"),         // truncated 2-byte sequence
+        from_hex("a180"),         // lone continuation byte
+        from_hex("a1ff"),         // invalid 0xff byte
+    }
+    each bad_utf8_cases as raw_case {
+        // Default allows raw bytes
+        let _ = msgpack.decode(raw_case) ! panic(E.message)
+        // Strict UTF-8 rejects
+        let rejected = false
+        msgpack.decode_with(raw_case, opts_utf8) ! {
+            assert(is_invalid_format(E))
+            rejected = true
+        }
+        assert(rejected)
+        // Also rejected in direct decode_to_with[String]
+        let typed_rejected = false
+        msgpack.decode_to_with[String](raw_case, opts_utf8) ! {
+            assert(is_invalid_format(E))
+            typed_rejected = true
+        }
+        assert(typed_rejected)
+    }
+
+    // Duplicate map keys: default last-wins vs reject_duplicate_keys
+    let dup_enc = msgpack.Encoder.new()
+    dup_enc.write_map_header(2)
+    dup_enc.write_str("a")
+    dup_enc.write_int(1)
+    dup_enc.write_str("a")
+    dup_enc.write_int(2)
+    let dup_wire = dup_enc.into_string()
+
+    // Default: last value wins
+    let dup_val = msgpack.decode(dup_wire) ! panic(E.message)
+    assert(dup_val["a"].int == 2)
+    let dup_rec = msgpack.decode_to[SmallRecord](dup_wire) ! panic(E.message)
+    assert(dup_rec.a == 2)
+
+    // reject_duplicate_keys: true rejects in decode_with, decode_to_with, Value.to_type_with, HashMap, and validate
+    let no_dup = msgpack.DecodeOptions { reject_duplicate_keys: true }
+    let d1 = false
+    msgpack.decode_with(dup_wire, no_dup) ! { assert(is_invalid_format(E)); d1 = true }
+    assert(d1)
+    let d2 = false
+    msgpack.decode_to_with[SmallRecord](dup_wire, no_dup) ! { assert(is_invalid_format(E)); d2 = true }
+    assert(d2)
+    let d3 = false
+    dup_val.to_type_with[SmallRecord](no_dup) ! { assert(is_invalid_format(E)); d3 = true }
+    assert(d3)
+    let d4 = false
+    msgpack.decode_to_with[HashMap[String, int]](dup_wire, no_dup) ! { assert(is_invalid_format(E)); d4 = true }
+    assert(d4)
+    let d5 = false
+    msgpack.validate(dup_wire, no_dup) ! { assert(is_invalid_format(E)); d5 = true }
+    assert(d5)
+
+    // reject_unknown_fields: true rejects extra fields in decode_to_with and Value.to_type_with
+    let extra_enc = msgpack.Encoder.new()
+    extra_enc.write_map_header(2)
+    extra_enc.write_str("a")
+    extra_enc.write_int(10)
+    extra_enc.write_str("mystery")
+    extra_enc.write_int(99)
+    let extra_wire = extra_enc.into_string()
+
+    let strict = msgpack.DecodeOptions.strict()
+    let u1 = false
+    msgpack.decode_to_with[SmallRecord](extra_wire, strict) ! {
+        assert(is_type_mismatch(E))
+        u1 = true
+    }
+    assert(u1)
+    let extra_val = msgpack.decode(extra_wire) ! panic(E.message)
+    let u2 = false
+    extra_val.to_type_with[SmallRecord](strict) ! {
+        assert(is_type_mismatch(E))
+        u2 = true
+    }
+    assert(u2)
+}
+
+test "Timestamp i64 overflow boundary and unvalidated mutated nanoseconds" {
+    // Exact upper i64 microsecond overflow boundary: 9_223_372_036_854 * 1_000_000 + 775_808 > i64.$max
+    let ts_over = msgpack.Timestamp.new(9_223_372_036_854, 775_808_000) ! panic(E.message)
+    let over_err = false
+    ts_over.to_datetime() ! {
+        assert(is_type_mismatch(E))
+        over_err = true
+    }
+    assert(over_err)
+
+    // Exact lower i64 microsecond underflow boundary
+    let ts_under = msgpack.Timestamp.new(-9_223_372_036_855, 224_191_000) ! panic(E.message)
+    let under_err = false
+    ts_under.to_datetime() ! {
+        assert(is_type_mismatch(E))
+        under_err = true
+    }
+    assert(under_err)
+
+    // Directly mutated Timestamp with nanoseconds > 999_999_999 must be rejected!
+    let bad = msgpack.Timestamp { seconds: 10, nanoseconds: 1_000_000_000 }
+    let e_dt = false
+    bad.to_datetime() ! { assert(is_invalid_format(E)); e_dt = true }
+    assert(e_dt)
+
+    let e_ext = false
+    bad.try_to_ext() ! { assert(is_invalid_format(E)); e_ext = true }
+    assert(e_ext)
+
+    let e_enc = false
+    msgpack.try_encode(bad) ! { assert(is_invalid_format(E)); e_enc = true }
+    assert(e_enc)
+
+    let slice_buf: [u8 x 32] = { 0... }
+    let e_in = false
+    msgpack.encode_in(bad, &slice_buf) ! { assert(is_invalid_format(E)); e_in = true }
+    assert(e_in)
+}
+
+test "String-backed enums, u64 enums > i64.$max, and ByteBuffer bin fields" {
+    let req = ByteBuffer.new(4)
+    req.write(from_hex("01020304"))
+    let opt = ByteBuffer.new(2)
+    opt.write(from_hex("cafe"))
+
+    let m = RichModel {
+        role: Role.admin
+        flags: BigFlags.all
+        opt_role: Role.editor
+        opt_flags: BigFlags.high
+        raw_buf: opt
+        required_buf: req
+    }
+
+    // Encode, try_encode, encode_in, and from[T] all agree
+    let wire = msgpack.encode(m)
+    let tried = msgpack.try_encode(m) ! panic(E.message)
+    assert(wire == tried)
+
+    let stack: [u8 x 256] = { 0... }
+    let n = msgpack.encode_in(m, &stack) ! panic(E.message)
+    let sv: local &[u8] = &stack
+    assert(sv.view(0, n).equals(wire))
+
+    let dyn = msgpack.from(m)
+    assert(dyn["role"].is_str && dyn["role"].str == "admin")
+    assert(dyn["flags"].is_uint && dyn["flags"].uint == u64.$max)
+    assert(dyn["opt_role"].str == "editor")
+    assert(dyn["opt_flags"].uint == 0x8000000000000000)
+    assert(dyn["raw_buf"].is_bin && to_hex(dyn["raw_buf"].bin) == "cafe")
+    assert(dyn["required_buf"].is_bin && to_hex(dyn["required_buf"].bin) == "01020304")
+
+    // Direct wire-to-type decode_to[RichModel]
+    let back = msgpack.decode_to[RichModel](wire) ! panic(E.message)
+    assert(back.role == Role.admin)
+    assert(back.flags == BigFlags.all)
+    assert(isset(back.opt_role) && back.opt_role == Role.editor)
+    assert(isset(back.opt_flags) && back.opt_flags == BigFlags.high)
+    assert(to_hex(back.raw_buf.to_string()) == "cafe")
+    assert(to_hex(back.required_buf.to_string()) == "01020304")
+
+    // Value.to_type[RichModel]
+    let back2 = dyn.to_type[RichModel]() ! panic(E.message)
+    assert(back2.role == Role.admin && back2.flags == BigFlags.all)
+    assert(to_hex(back2.required_buf.to_string()) == "01020304")
+
+    // Empty ByteBuffer is omitted when $tag(omitempty) is set
+    let sparse = RichModel {
+        role: Role.viewer
+        flags: BigFlags.none
+        required_buf: ByteBuffer.new(0)
+    }
+    let sparse_val = msgpack.from(sparse)
+    assert(!sparse_val.has("raw_buf") && !sparse_val.has("opt_role") && !sparse_val.has("opt_flags"))
+    assert(sparse_val.has("required_buf") && sparse_val["required_buf"].is_bin && sparse_val["required_buf"].length == 0)
+
+    // Invalid String enum & u64 enum variants throw .type_mismatch
+    let bad_role = false
+    msgpack.decode_to[Role](msgpack.encode("superuser")) ! { assert(is_type_mismatch(E)); bad_role = true }
+    assert(bad_role)
+    let bad_flag = false
+    msgpack.decode_to[BigFlags](msgpack.encode(12345)) ! { assert(is_type_mismatch(E)); bad_flag = true }
+    assert(bad_flag)
+}
+
+test "f64 Inf / -Inf / NaN -> f32 conversion" {
+    // +Inf
+    let pos_inf_wire = from_hex("cb7ff0000000000000")
+    let f32_pinf = msgpack.decode_to[f32](pos_inf_wire) ! panic(E.message)
+    assert(f32_pinf > 1e30)
+    let v_pinf = msgpack.decode(pos_inf_wire) ! panic(E.message)
+    assert((v_pinf.float32_value() ! panic(E.message)) > 1e30)
+
+    // -Inf
+    let neg_inf_wire = from_hex("cbfff0000000000000")
+    let f32_ninf = msgpack.decode_to[f32](neg_inf_wire) ! panic(E.message)
+    assert(f32_ninf < -1e30)
+
+    // NaN
+    let nan_wire = from_hex("cb7ff8000000000000")
+    let f32_nan = msgpack.decode_to[f32](nan_wire) ! panic(E.message)
+    assert(f32_nan != f32_nan)
+}
+
+test "Cycle-safe Value.equals, value_to_json, write_json_value, and Value builder/to_string helpers" {
+    // Cyclic Value.equals does not stack overflow
+    let a1 = Array[msgpack.Value]{ msgpack.Value.from_int(1) }
+    let va1 = msgpack.Value.from_array(a1)
+    a1.append(va1)
+
+    let a2 = Array[msgpack.Value]{ msgpack.Value.from_int(1) }
+    let va2 = msgpack.Value.from_array(a2)
+    a2.append(va2)
+
+    let a3 = Array[msgpack.Value]{ msgpack.Value.from_int(2) }
+    let va3 = msgpack.Value.from_array(a3)
+    a3.append(va3)
+
+    assert(va1 == va1)
+    assert(va1 == va2)
+    assert(va1 != va3)
+
+    // Cyclic Value -> json.Value does not stack overflow
+    let jv = va1.to_type[json.Value]() ! panic(E.message)
+    assert(jv[0].int == 1 && jv[1].is_null)
+
+    // Cyclic json.Value -> msgpack.encode / try_encode does not stack overflow
+    let jarr = Array[json.Value]{ 42 }
+    let jcyc: json.Value = jarr
+    jarr.append(jcyc)
+    let encoded_jcyc = msgpack.encode(jcyc)
+    let dec_jcyc = msgpack.decode(encoded_jcyc) ! panic(E.message)
+    assert(dec_jcyc[0].int == 42 && dec_jcyc[1].is_nil)
+    let jcyc_err = false
+    msgpack.try_encode(jcyc) ! {
+        assert(is_depth_limit(E))
+        jcyc_err = true
+    }
+    assert(jcyc_err)
+
+    // Value builder mutators: push, set, set_key, remove, is_empty
+    let arr = msgpack.Value.from_array()
+    assert(arr.is_empty)
+    arr.push(msgpack.Value.from_int(10)) ! panic(E.message)
+    arr.push(msgpack.Value.from_str("hi")) ! panic(E.message)
+    assert(!arr.is_empty && arr.length == 2 && arr[1].str == "hi")
+
+    let map = msgpack.Value.from_entries()
+    assert(map.is_empty)
+    map.set("a", msgpack.Value.from_int(1)) ! panic(E.message)
+    map.set("a", msgpack.Value.from_int(2)) ! panic(E.message) // updates in place
+    assert(map.length == 1 && map["a"].int == 2)
+    map.set_key(msgpack.Value.from_int(7), msgpack.Value.from_bool(true)) ! panic(E.message)
+    assert(map.length == 2 && (map.get_key(msgpack.Value.from_int(7)) ! panic(E.message)).bool == true)
+    assert(map.remove("a") && !map.has("a") && !map.remove("missing"))
+
+    // Mutating wrong kind throws .type_mismatch
+    let push_err = false
+    map.push(msgpack.Value.nil()) ! { assert(is_type_mismatch(E)); push_err = true }
+    assert(push_err)
+    let set_err = false
+    arr.set("x", msgpack.Value.nil()) ! { assert(is_type_mismatch(E)); set_err = true }
+    assert(set_err)
+
+    // Value.to_string() formatting across kinds + cycle safety
+    assert(msgpack.Value.nil().to_string() == "nil")
+    assert(msgpack.Value.from_bool(true).to_string() == "true")
+    assert(msgpack.Value.from_int(-5).to_string() == "-5")
+    assert(msgpack.Value.from_str("a\"b\nc").to_string() == "\"a\\\"b\\nc\"")
+    assert(msgpack.Value.from_bin(from_hex("cafe")).to_string() == "bin(2: cafe)")
+    assert(msgpack.Value.from_ext(7, from_hex("aa")).to_string() == "ext(type=7, 1: aa)")
+    let ts_v = msgpack.Value.from_timestamp(msgpack.Timestamp.new(100, 500) ! panic(E.message))
+    assert(ts_v.to_string() == "timestamp(100.000000500)")
+    assert(arr.to_string() == "[10, \"hi\"]")
+    assert(va1.to_string() == "[1, [<cycle>]]")
+}

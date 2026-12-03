@@ -83,6 +83,21 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     }
 }
 
+/// Zero-copy view of a MessagePack extension value (`ext`) returned by `Decoder.read_ext_view()`.
+///
+/// References the decoder's underlying source bytes directly without allocating a `String`.
++ struct ExtView {
+    /// Extension type code (`-128 .. 127`).
+    + type: i8
+    /// Raw extension payload bytes referencing the source buffer.
+    + data: &[u8]
+
+    /// Converts this view into an owned `Ext` by copying the payload bytes.
+    + fn to_ext() Ext {
+        return Ext.new(this.type, this.data)
+    }
+}
+
 /// A MessagePack Timestamp extension value (`ext` type `-1`).
 ///
 /// Stores seconds since the Unix epoch (`1970-01-01T00:00:00Z`) and non-negative nanoseconds
@@ -105,19 +120,18 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         }
     }
 
-    /// Decodes a `Timestamp` from a MessagePack `Ext` (must have `type == -1` and 4, 8, or 12 bytes).
-    + static fn from_ext(ext: Ext) Timestamp !Error {
-        if ext.type != TIMESTAMP_EXT_TYPE {
+    /// Decodes a `Timestamp` from raw extension bytes (`ext_type` must be `-1` and `data` 4, 8, or 12 bytes).
+    + static fn from_ext_bytes(ext_type: i8, data: local &[u8]) Timestamp !Error {
+        if ext_type != TIMESTAMP_EXT_TYPE {
             throw .type_mismatch("Expected timestamp ext type -1")
         }
-        let data = ext.data
-        let len = data.bytes
+        let len = data.length
         if len == 4 {
-            let secs = read_be_u32(data, 0)
+            let secs = read_be_u32_slice(data, 0)
             return Timestamp { seconds: secs.to(i64), nanoseconds: 0 }
         }
         if len == 8 {
-            let packed = read_be_u64(data, 0)
+            let packed = read_be_u64_slice(data, 0)
             let nanos = (packed >> 34).to(u32)
             if nanos > MAX_TIMESTAMP_NANOS {
                 throw .invalid_format("Timestamp64 nanoseconds exceed 999999999", 0)
@@ -126,18 +140,28 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
             return Timestamp { seconds: secs, nanoseconds: nanos }
         }
         if len == 12 {
-            let nanos = read_be_u32(data, 0)
+            let nanos = read_be_u32_slice(data, 0)
             if nanos > MAX_TIMESTAMP_NANOS {
                 throw .invalid_format("Timestamp96 nanoseconds exceed 999999999", 0)
             }
-            let secs = read_be_u64(data, 4).to(i64)
+            let secs = read_be_u64_slice(data, 4).to(i64)
             return Timestamp { seconds: secs, nanoseconds: nanos }
         }
         throw .invalid_format("Invalid timestamp ext length: expected 4, 8, or 12 bytes", 0)
     }
 
-    /// Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
-    + fn to_ext() Ext {
+    /// Decodes a `Timestamp` from a MessagePack `Ext` (must have `type == -1` and 4, 8, or 12 bytes).
+    + static fn from_ext(ext: Ext) Timestamp !Error {
+        return Timestamp.from_ext_bytes(ext.type, ext.data) !>
+    }
+
+    /// Fallibly encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`.
+    + fn try_to_ext() Ext !Error {
+        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+        }
         let buf = ByteBuffer.new(12)
         if this.seconds >= 0 && this.seconds <= 0x3ffffffff {
             let data64: u64 = (this.nanoseconds.to(u64) << 34) | this.seconds.to(u64)
@@ -156,6 +180,13 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         }
     }
 
+    /// Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
+    ///
+    /// Panics if `nanoseconds > 999_999_999`; use `try_to_ext()` for fallible validation.
+    + fn to_ext() Ext {
+        return this.try_to_ext() ! panic(E.message)
+    }
+
     /// Converts a `time.DateTime` to a `Timestamp` (microsecond precision).
     + static fn from_datetime(dt: time.DateTime) Timestamp {
         let us = dt.unix_us()
@@ -172,11 +203,30 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     }
 
     /// Converts this `Timestamp` to a UTC `time.DateTime` (truncated to microseconds).
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` if the
+    /// resulting timestamp lies outside the `i64` microsecond or `time.DateTime` range.
     + fn to_datetime() time.DateTime !Error {
-        if this.seconds > 9_223_372_036_854 || this.seconds < -9_223_372_036_854 {
+        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+        }
+        let sub_us = (this.nanoseconds / 1000).to(i64)
+        // Exact i64 microsecond bounds:
+        // i64.$max =  9_223_372_036_854_775_807 -> seconds == 9_223_372_036_854, sub_us <= 775_807
+        // i64.$min = -9_223_372_036_854_775_808 -> seconds == -9_223_372_036_855, sub_us >= 224_192
+        if this.seconds > 9_223_372_036_854 || (this.seconds == 9_223_372_036_854 && sub_us > 775_807) {
             throw .type_mismatch("Timestamp out of DateTime range")
         }
-        let us = this.seconds * 1_000_000 + (this.nanoseconds / 1000).to(i64)
+        if this.seconds < -9_223_372_036_855 || (this.seconds == -9_223_372_036_855 && sub_us < 224_192) {
+            throw .type_mismatch("Timestamp out of DateTime range")
+        }
+        let us: i64 = 0
+        if this.seconds == -9_223_372_036_855 {
+            // Avoid multiplying -9_223_372_036_855 * 1_000_000 which would underflow i64
+            us = -9_223_372_036_854_000_000 - (1_000_000 - sub_us)
+        } else {
+            us = this.seconds * 1_000_000 + sub_us
+        }
         return time.DateTime.from_unix_us(us.to(int)) ! throw .type_mismatch("Timestamp out of DateTime range")
     }
 
@@ -354,6 +404,14 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     + get is_ext: bool { return this.kind == Kind.ext }
     /// Returns true when the value is a Timestamp extension (`ext` with `type == -1`).
     + get is_timestamp: bool { return this.kind == Kind.ext && this.ext_type_val == TIMESTAMP_EXT_TYPE }
+
+    /// Returns true for `nil`, empty `str`/`bin`/`ext`, and empty `array`/`map`; false for other scalars.
+    + get is_empty: bool {
+        if this.kind == Kind.nil : return true
+        if this.kind == Kind.str || this.kind == Kind.bin || this.kind == Kind.ext : return this.str_val.bytes == 0
+        if this.kind == Kind.array || this.kind == Kind.map : return this.length == 0
+        return false
+    }
 
     /// Returns the boolean held, or `false` if not a boolean.
     + get bool: bool {
@@ -538,8 +596,10 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
 
     /// Decodes a `Timestamp` from this value if it is an `ext` with `type == -1`.
     + fn timestamp_value() Timestamp !Error {
-        let ext = this.ext_value() !>
-        return Timestamp.from_ext(ext) !>
+        if this.kind != Kind.ext {
+            throw .type_mismatch("Expected ext, got " + this.kind_name())
+        }
+        return Timestamp.from_ext_bytes(this.ext_type_val, this.str_val) !>
     }
 
     /// Returns byte length for `str`/`bin`/`ext`, item count for `array`/`map`, or `0` otherwise.
@@ -554,6 +614,81 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
             return isset(items) ? items.length : 0
         }
         return 0
+    }
+
+    /// Appends `item` to this array value. Throws `.type_mismatch` when this value is not an array.
+    + fn push(item: Value) !Error {
+        if this.kind != Kind.array {
+            throw .type_mismatch("Expected array for push, got " + this.kind_name())
+        }
+        let arr = this.array_val
+        if !isset(arr) {
+            let fresh = Array[Value]{ item }
+            this.array_val = fresh
+            return
+        }
+        arr.append(item)
+    }
+
+    /// Sets string `key` to `value` on this map value (updating in place if present, appending otherwise).
+    ///
+    /// Throws `.type_mismatch` when this value is not a map.
+    + fn set(key: String, value: Value) !Error {
+        if this.kind != Kind.map {
+            throw .type_mismatch("Expected map for set, got " + this.kind_name())
+        }
+        let items = this.entries_val
+        if !isset(items) {
+            let fresh = Array[MapEntry]{ MapEntry { key: Value.from_str(key), value: value } }
+            this.entries_val = fresh
+            return
+        }
+        each items as entry {
+            if entry.key.is_str && entry.key.str_val == key {
+                entry.value = value
+                return
+            }
+        }
+        items.append(MapEntry { key: Value.from_str(key), value: value })
+    }
+
+    /// Sets arbitrary `Value` `key` to `value` on this map value (updating in place if present, appending otherwise).
+    ///
+    /// Throws `.type_mismatch` when this value is not a map.
+    + fn set_key(key: Value, value: Value) !Error {
+        if this.kind != Kind.map {
+            throw .type_mismatch("Expected map for set_key, got " + this.kind_name())
+        }
+        let items = this.entries_val
+        if !isset(items) {
+            let fresh = Array[MapEntry]{ MapEntry { key: key, value: value } }
+            this.entries_val = fresh
+            return
+        }
+        each items as entry {
+            if entry.key == key {
+                entry.value = value
+                return
+            }
+        }
+        items.append(MapEntry { key: key, value: value })
+    }
+
+    /// Removes all entries with string `key` from this map value, returning true if any entry was removed.
+    + fn remove(key: String) bool {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) : return false
+        let removed = false
+        let kept = Array[MapEntry]{}
+        each items as entry {
+            if entry.key.is_str && entry.key.str_val == key {
+                removed = true
+            } else {
+                kept.append(entry)
+            }
+        }
+        if removed : this.entries_val = kept
+        return removed
     }
 
     /// Returns the array element at `key` or the map value for string `key`, or `Value.nil()` when absent.
@@ -614,55 +749,24 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         return false
     }
 
-    /// Deep structural equality; backs `==`.
+    /// Deep structural equality with cycle and depth protection; backs `==`.
     ///
     /// Signed and unsigned integers representing the same numeric value compare equal.
     + fn equals(other: Value) bool $eq {
-        if this.kind != other.kind {
-            if this.kind == Kind.int && other.kind == Kind.uint {
-                return this.int_val >= 0 && this.int_val.to(u64) == other.uint_val
-            }
-            if this.kind == Kind.uint && other.kind == Kind.int {
-                return other.int_val >= 0 && this.uint_val == other.int_val.to(u64)
-            }
-            return false
-        }
-        match this.kind {
-            Kind.nil => return true
-            Kind.bool => return this.bool_val == other.bool_val
-            Kind.int => return this.int_val == other.int_val
-            Kind.uint => return this.uint_val == other.uint_val
-            Kind.float => return this.float_val == other.float_val
-            Kind.str => return this.str_val == other.str_val
-            Kind.bin => return this.str_val == other.str_val
-            Kind.ext => return this.ext_type_val == other.ext_type_val && this.str_val == other.str_val
-            Kind.array => {
-                let a = this.array
-                let b = other.array
-                if a.length != b.length : return false
-                let i: uint = 0
-                while i < a.length {
-                    let av = a.get(i) ! return false
-                    let bv = b.get(i) ! return false
-                    if av != bv : return false
-                    i++
-                }
-                return true
-            }
-            Kind.map => {
-                let a = this.entries
-                let b = other.entries
-                if a.length != b.length : return false
-                let i: uint = 0
-                while i < a.length {
-                    let ae = a.get(i) ! return false
-                    let be = b.get(i) ! return false
-                    if ae != be : return false
-                    i++
-                }
-                return true
-            }
-        }
+        let stack_a: [uint x MAX_DEPTH] = { 0... }
+        let stack_b: [uint x MAX_DEPTH] = { 0... }
+        let sa: local mut &[uint] = &stack_a
+        let sb: local mut &[uint] = &stack_b
+        return values_equal(this, other, 0, sa, sb)
+    }
+
+    /// Formats this value as a human-readable diagnostic string (safe on cyclic values).
+    + fn to_string() String {
+        let buf = ByteBuffer.new(64)
+        let stack: [uint x MAX_DEPTH] = { 0... }
+        let s: local mut &[uint] = &stack
+        format_value(this, buf, 0, s)
+        return buf.into_string()
     }
 
     /// Encodes this value to MessagePack bytes.
@@ -674,6 +778,256 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     + fn encode_into(out: io.Writer) uint !io.IoError {
         return encode_into(this, out) !>
     }
+}
+
+fn values_equal(a: Value, b: Value, depth: uint, stack_a: local mut &[uint], stack_b: local mut &[uint]) bool {
+    if a.kind != b.kind {
+        if a.kind == Kind.int && b.kind == Kind.uint {
+            return a.int_val >= 0 && a.int_val.to(u64) == b.uint_val
+        }
+        if a.kind == Kind.uint && b.kind == Kind.int {
+            return b.int_val >= 0 && a.uint_val == b.int_val.to(u64)
+        }
+        return false
+    }
+    match a.kind {
+        Kind.nil => return true
+        Kind.bool => return a.bool_val == b.bool_val
+        Kind.int => return a.int_val == b.int_val
+        Kind.uint => return a.uint_val == b.uint_val
+        Kind.float => return a.float_val == b.float_val
+        Kind.str => return a.str_val == b.str_val
+        Kind.bin => return a.str_val == b.str_val
+        Kind.ext => return a.ext_type_val == b.ext_type_val && a.str_val == b.str_val
+        Kind.array => {
+            let arr_a = a.array_val
+            let arr_b = b.array_val
+            if !isset(arr_a) {
+                if !isset(arr_b) : return true
+                return arr_b.length == 0
+            }
+            if !isset(arr_b) : return arr_a.length == 0
+            let id_a = pointer_identity(arr_a)
+            let id_b = pointer_identity(arr_b)
+            if id_a == id_b : return true
+            if arr_a.length != arr_b.length : return false
+            // Coinductive cycle guard: if this pair is already being compared, assume equal
+            let k: uint = 0
+            while k < depth {
+                let sa = stack_a.get(k) !? 0
+                let sb = stack_b.get(k) !? 0
+                if sa == id_a && sb == id_b : return true
+                k++
+            }
+            if depth >= MAX_DEPTH : return false
+            stack_a.set(depth, id_a) _
+            stack_b.set(depth, id_b) _
+            let i: uint = 0
+            while i < arr_a.length {
+                let av = arr_a.get(i) ! return false
+                let bv = arr_b.get(i) ! return false
+                if !values_equal(av, bv, depth + 1, stack_a, stack_b) : return false
+                i++
+            }
+            return true
+        }
+        Kind.map => {
+            let map_a = a.entries_val
+            let map_b = b.entries_val
+            if !isset(map_a) {
+                if !isset(map_b) : return true
+                return map_b.length == 0
+            }
+            if !isset(map_b) : return map_a.length == 0
+            let id_a = pointer_identity(map_a)
+            let id_b = pointer_identity(map_b)
+            if id_a == id_b : return true
+            if map_a.length != map_b.length : return false
+            let k: uint = 0
+            while k < depth {
+                let sa = stack_a.get(k) !? 0
+                let sb = stack_b.get(k) !? 0
+                if sa == id_a && sb == id_b : return true
+                k++
+            }
+            if depth >= MAX_DEPTH : return false
+            stack_a.set(depth, id_a) _
+            stack_b.set(depth, id_b) _
+            let i: uint = 0
+            while i < map_a.length {
+                let ae = map_a.get(i) ! return false
+                let be = map_b.get(i) ! return false
+                if !values_equal(ae.key, be.key, depth + 1, stack_a, stack_b) : return false
+                if !values_equal(ae.value, be.value, depth + 1, stack_a, stack_b) : return false
+                i++
+            }
+            return true
+        }
+    }
+}
+
+fn format_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint]) {
+    match v.kind {
+        Kind.nil => buf.write("nil")
+        Kind.bool => buf.write(v.bool_val ? "true" : "false")
+        Kind.int => buf.write_int_ascii(v.int_val.to(int))
+        Kind.uint => buf.write_uint_ascii(v.uint_val.to(uint))
+        Kind.float => buf.write_f64_ascii_shortest(v.float_val)
+        Kind.str => format_quoted_string(v.str_val, buf)
+        Kind.bin => {
+            buf.write("bin(")
+            buf.write_uint_ascii(v.str_val.bytes)
+            if v.str_val.bytes > 0 {
+                buf.write(": ")
+                format_hex_preview(v.str_val, buf, 32)
+            }
+            buf.write_byte(')')
+        }
+        Kind.ext => {
+            if v.ext_type_val == TIMESTAMP_EXT_TYPE {
+                let ts = Timestamp.from_ext_bytes(v.ext_type_val, v.str_val) ! {
+                    format_ext_generic(v.ext_type_val, v.str_val, buf)
+                    return
+                }
+                buf.write("timestamp(")
+                buf.write_int_ascii(ts.seconds.to(int))
+                if ts.nanoseconds > 0 {
+                    buf.write_byte('.')
+                    format_nanos_padded(ts.nanoseconds, buf)
+                }
+                buf.write_byte(')')
+                return
+            }
+            format_ext_generic(v.ext_type_val, v.str_val, buf)
+        }
+        Kind.array => {
+            if depth >= MAX_DEPTH {
+                buf.write("[<depth limit>]")
+                return
+            }
+            let arr = v.array_val
+            if !isset(arr) || arr.length == 0 {
+                buf.write("[]")
+                return
+            }
+            let id = pointer_identity(arr)
+            if stack_contains(stack, depth, id) {
+                buf.write("[<cycle>]")
+                return
+            }
+            stack.set(depth, id) _
+            buf.write_byte('[')
+            let i: uint = 0
+            while i < arr.length {
+                if i > 0 : buf.write(", ")
+                let item = arr.get(i) ! break
+                format_value(item, buf, depth + 1, stack)
+                i++
+            }
+            buf.write_byte(']')
+        }
+        Kind.map => {
+            if depth >= MAX_DEPTH {
+                buf.write("{<depth limit>}")
+                return
+            }
+            let items = v.entries_val
+            if !isset(items) || items.length == 0 {
+                buf.write("{}")
+                return
+            }
+            let id = pointer_identity(items)
+            if stack_contains(stack, depth, id) {
+                buf.write("{<cycle>}")
+                return
+            }
+            stack.set(depth, id) _
+            buf.write_byte('{')
+            let i: uint = 0
+            while i < items.length {
+                if i > 0 : buf.write(", ")
+                let entry = items.get(i) ! break
+                format_value(entry.key, buf, depth + 1, stack)
+                buf.write(": ")
+                format_value(entry.value, buf, depth + 1, stack)
+                i++
+            }
+            buf.write_byte('}')
+        }
+    }
+}
+
+fn format_ext_generic(ext_type: i8, data: String, buf: ByteBuffer) {
+    buf.write("ext(type=")
+    buf.write_int_ascii(ext_type.to(int))
+    buf.write(", ")
+    buf.write_uint_ascii(data.bytes)
+    if data.bytes > 0 {
+        buf.write(": ")
+        format_hex_preview(data, buf, 32)
+    }
+    buf.write_byte(')')
+}
+
+fn format_hex_preview(data: String, buf: ByteBuffer, max_bytes: uint) {
+    let digits = "0123456789abcdef"
+    let limit = data.bytes < max_bytes ? data.bytes : max_bytes
+    let i: uint = 0
+    while i < limit {
+        let b = data[i]
+        buf.write_byte(digits[(b >> 4).to(uint)])
+        buf.write_byte(digits[(b & 0x0f).to(uint)])
+        i++
+    }
+    if data.bytes > max_bytes : buf.write("...")
+}
+
+fn format_nanos_padded(nanos: u32, buf: ByteBuffer) {
+    let divisor: u32 = 100_000_000
+    let rem = nanos
+    while divisor > 0 {
+        let digit = (rem / divisor).to(u8)
+        buf.write_byte('0' + digit)
+        rem = rem % divisor
+        divisor = divisor / 10
+    }
+}
+
+fn format_quoted_string(s: String, buf: ByteBuffer) {
+    let digits = "0123456789abcdef"
+    buf.write_byte('"')
+    let i: uint = 0
+    while i < s.bytes {
+        let b = s[i]
+        if b == '"' {
+            buf.write("\\\"")
+        } else if b == '\\' {
+            buf.write("\\\\")
+        } else if b == '\n' {
+            buf.write("\\n")
+        } else if b == '\r' {
+            buf.write("\\r")
+        } else if b == '\t' {
+            buf.write("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            buf.write("\\x")
+            buf.write_byte(digits[(b >> 4).to(uint)])
+            buf.write_byte(digits[(b & 0x0f).to(uint)])
+        } else {
+            buf.write_byte(b)
+        }
+        i++
+    }
+    buf.write_byte('"')
+}
+
+fn stack_contains(stack: local &[uint], len: uint, id: uint) bool $inline {
+    let i: uint = 0
+    while i < len {
+        if (stack.get(i) !? 0) == id : return true
+        i++
+    }
+    return false
 }
 
 fn f64_to_f32_checked(value: f64) f32 !Error {
@@ -688,16 +1042,16 @@ fn f64_to_f32_checked(value: f64) f32 !Error {
     return converted
 }
 
-fn read_be_u32(data: String, offset: uint) u32 {
-    let b0 = data[offset].to(u32)
-    let b1 = data[offset + 1].to(u32)
-    let b2 = data[offset + 2].to(u32)
-    let b3 = data[offset + 3].to(u32)
+fn read_be_u32_slice(data: local &[u8], offset: uint) u32 {
+    let b0 = (data.get(offset) !? 0).to(u32)
+    let b1 = (data.get(offset + 1) !? 0).to(u32)
+    let b2 = (data.get(offset + 2) !? 0).to(u32)
+    let b3 = (data.get(offset + 3) !? 0).to(u32)
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
 
-fn read_be_u64(data: String, offset: uint) u64 {
-    let hi = read_be_u32(data, offset).to(u64)
-    let lo = read_be_u32(data, offset + 4).to(u64)
+fn read_be_u64_slice(data: local &[u8], offset: uint) u64 {
+    let hi = read_be_u32_slice(data, offset).to(u64)
+    let lo = read_be_u32_slice(data, offset + 4).to(u64)
     return (hi << 32) | lo
 }

@@ -1,0 +1,485 @@
+use msgpack
+use valk.io
+
+class ChunkedWriter is io.Writer {
+    + buf: ByteBuffer (.new())
+    + max_per_write: uint (1)
+    + calls: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        this.calls++
+        if data.length == 0 : return 0
+        let n = data.length < this.max_per_write ? data.length : this.max_per_write
+        return this.buf.write(data.view(0, n))
+    }
+}
+
+class ZeroProgressWriter is io.Writer {
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let _ = data.length
+        return 0
+    }
+}
+
+class FailingWriter is io.Writer {
+    + fn write(data: local &[u8]) uint !io.IoError {
+        let _ = data.length
+        throw .timeout
+    }
+}
+
+class ChunkedReader is io.Reader {
+    + data: String
+    + pos: uint (0)
+    + max_per_read: uint (1)
+    + fail_at: uint (uint.$max)
+    + fail_err: io.IoError (.read)
+
+    + fn read(buf: local mut &[u8]) uint !io.IoError {
+        if this.pos >= this.fail_at {
+            throw this.fail_err
+        }
+        if this.pos >= this.data.bytes : return 0
+        let remain = this.data.bytes - this.pos
+        let want = remain < this.max_per_read ? remain : this.max_per_read
+        if want > buf.length : want = buf.length
+        let i: uint = 0
+        while i < want {
+            buf.set(i, this.data[this.pos + i]) _
+            i++
+        }
+        this.pos += want
+        return want
+    }
+}
+
+class StreamRecord {
+    id: u64
+    name: String
+    score: f32 (0.0)
+}
+
+test "All Encoder primitives, headers, write_raw, view, to_buffer, and clear" {
+    let shared = ByteBuffer.new(32)
+    let enc = msgpack.Encoder.to_buffer(shared)
+    let ts = msgpack.Timestamp.new(1700000000, 123_456_789) ! panic(E.message)
+
+    enc.write_array_header(13)
+    enc.write_nil()
+    enc.write_bool(false)
+    enc.write_bool(true)
+    enc.write_int(-42)
+    enc.write_uint(u64.$max)
+    enc.write_f32(1.5)
+    enc.write_f64(2.25)
+    enc.write_str("hi")
+    enc.write_bin(from_hex("deadbeef"))
+    enc.write_ext(9, from_hex("cafe"))
+    enc.write_timestamp(ts)
+
+    // Manual header + write_raw splicing for str, bin, ext
+    enc.write_map_header(3)
+    enc.write_str_header(1)
+    enc.write_raw("s")
+    enc.write_str_header(3)
+    enc.write_raw("abc")
+    enc.write_str("b")
+    enc.write_bin_header(2)
+    enc.write_raw(from_hex("0102"))
+    enc.write_str("e")
+    enc.write_ext_header(5, 2)
+    enc.write_raw(from_hex("3344"))
+
+    // Splice a pre-encoded MessagePack frame verbatim
+    let pre_encoded = msgpack.encode(Array[int]{ 10, 20 })
+    enc.write_raw(pre_encoded)
+
+    assert(enc.length == shared.length)
+    assert(enc.view().length == enc.length)
+    let copy_str = enc.to_string()
+    assert(copy_str.bytes == enc.length)
+
+    let val = msgpack.decode(enc.view()) ! panic(E.message)
+    assert(val.is_array && val.length == 13)
+    assert(val[0].is_nil)
+    assert(val[1].is_bool && !val[1].bool)
+    assert(val[2].is_bool && val[2].bool)
+    assert(val[3].int == -42)
+    assert(val[4].is_uint && val[4].uint == u64.$max)
+    assert(val[5].is_float32 && val[5].float32 == 1.5)
+    assert(val[6].is_float64 && val[6].float == 2.25)
+    assert(val[7].str == "hi")
+    assert(to_hex(val[8].bin) == "deadbeef")
+    assert(val[9].ext.type == 9 && to_hex(val[9].ext.data) == "cafe")
+    assert((val[10].timestamp_value() ! panic(E.message)) == ts)
+    assert(val[11]["s"].str == "abc")
+    assert(to_hex(val[11]["b"].bin) == "0102")
+    assert(val[11]["e"].ext.type == 5 && to_hex(val[11]["e"].ext.data) == "3344")
+    assert(val[12].is_array && val[12][0].int == 10 && val[12][1].int == 20)
+
+    enc.clear()
+    assert(enc.length == 0 && shared.length == 0)
+    enc.write_int(7)
+    assert(to_hex(enc.into_string()) == "07")
+}
+
+test "Zero-copy Decoder streaming primitives: peek, read_*, skip, raw_frame, reset_with" {
+    let ts = msgpack.Timestamp.new(1700000000, 500_000_000) ! panic(E.message)
+    let enc = msgpack.Encoder.new()
+    enc.write_nil()
+    enc.write_bool(true)
+    enc.write_int(-1000)
+    enc.write_uint(u64.$max)
+    enc.write_f32(0.5)
+    enc.write_f64(3.5)
+    enc.write_str("zero-copy")
+    enc.write_bin(from_hex("00112233"))
+    enc.write_ext(12, from_hex("aabbccdd"))
+    enc.write_timestamp(ts)
+    enc.write_array_header(2)
+    enc.write_int(11)
+    enc.write_int(22)
+    enc.write_map_header(1)
+    enc.write_str("k")
+    enc.write_str("v")
+    // Complex object to skip, followed by frame to extract raw
+    enc.encode(Map[Array[int]]{ "skip_me" => Array[int]{ 1, 2, 3 } })
+    let expected_frame = msgpack.encode(Array[String]{ "raw", "frame" })
+    enc.write_raw(expected_frame)
+
+    let wire = enc.into_string()
+    let dec = msgpack.Decoder.from_bytes(wire)
+
+    assert((dec.peek_tag() ! panic(E.message)) == 0xc0)
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.nil)
+    dec.read_nil() ! panic(E.message)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.bool)
+    assert((dec.read_bool() ! panic(E.message)) == true)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.int)
+    assert((dec.read_int() ! panic(E.message)) == -1000)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.uint)
+    assert((dec.read_uint() ! panic(E.message)) == u64.$max)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.float)
+    assert((dec.read_f32() ! panic(E.message)) == 0.5)
+    assert((dec.read_f64() ! panic(E.message)) == 3.5)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.str)
+    let sv = dec.read_str_view() ! panic(E.message)
+    assert(sv.equals("zero-copy"))
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.bin)
+    let bv = dec.read_bin_view() ! panic(E.message)
+    assert(bv.length == 4 && bv.equals(from_hex("00112233")))
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.ext)
+    let ev = dec.read_ext_view() ! panic(E.message)
+    assert(ev.type == 12 && ev.data.equals(from_hex("aabbccdd")))
+    assert(ev.to_ext() == msgpack.Ext.new(12, from_hex("aabbccdd")))
+
+    let rts = dec.read_timestamp() ! panic(E.message)
+    assert(rts == ts)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.array)
+    let alen = dec.read_array_header() ! panic(E.message)
+    assert(alen == 2)
+    assert((dec.read_int() ! panic(E.message)) == 11)
+    assert((dec.read_int() ! panic(E.message)) == 22)
+
+    assert((dec.peek_kind() ! panic(E.message)) == msgpack.Kind.map)
+    let mlen = dec.read_map_header() ! panic(E.message)
+    assert(mlen == 1)
+    assert((dec.read_str() ! panic(E.message)) == "k")
+    assert((dec.read_str() ! panic(E.message)) == "v")
+
+    // Skip complex map
+    dec.skip() ! panic(E.message)
+
+    // Raw frame extraction
+    let frame = dec.raw_frame() ! panic(E.message)
+    assert(frame.equals(expected_frame))
+    assert(dec.is_eof)
+
+    // Reuse Decoder with reset_with
+    dec.reset_with(msgpack.encode("reused"))
+    assert(dec.pos == 0 && !dec.is_eof)
+    assert((dec.read_str() ! panic(E.message)) == "reused")
+    assert(dec.is_eof)
+}
+
+test "Decoder transactional cursor on errors and defensive pos out-of-bounds" {
+    let enc = msgpack.Encoder.new()
+    enc.encode("not-an-int")
+    enc.encode(StreamRecord { id: 1, name: "ok", score: 2.5 })
+    let wire = enc.into_string()
+
+    let dec = msgpack.Decoder.new(wire)
+    // Type mismatch on read_int leaves pos at 0
+    let int_failed = false
+    dec.read_int() ! {
+        assert(is_type_mismatch(E))
+        int_failed = true
+    }
+    assert(int_failed && dec.pos == 0)
+
+    // Type mismatch on decode_to[StreamRecord] leaves pos at 0!
+    let rec_failed = false
+    dec.decode_to[StreamRecord]() ! {
+        assert(is_type_mismatch(E))
+        rec_failed = true
+    }
+    assert(rec_failed && dec.pos == 0)
+
+    // Now read as String and then decode_to[StreamRecord]
+    assert((dec.read_str() ! panic(E.message)) == "not-an-int")
+    let after_str = dec.pos
+
+    // Decoding as int fails and leaves pos at after_str
+    let second_fail = false
+    dec.decode_to[int]() ! {
+        assert(is_type_mismatch(E))
+        second_fail = true
+    }
+    assert(second_fail && dec.pos == after_str)
+
+    let rec = dec.decode_to[StreamRecord]() ! panic(E.message)
+    assert(rec.id == 1 && rec.name == "ok" && rec.score == 2.5)
+    assert(dec.is_eof)
+
+    // Defensive pos > source.length never underflows or panics
+    let oob = msgpack.Decoder.new(from_hex("0102"))
+    oob.pos = 999999
+    assert(oob.is_eof && oob.remaining == 0)
+    let oob_dec = false
+    oob.decode() ! { assert(is_truncated(E)); oob_dec = true }
+    assert(oob_dec)
+    let oob_peek = false
+    oob.peek_kind() ! { assert(is_truncated(E)); oob_peek = true }
+    assert(oob_peek)
+    let oob_skip = false
+    oob.skip() ! { assert(is_truncated(E)); oob_skip = true }
+    assert(oob_skip)
+    let oob_str = false
+    oob.read_str_view() ! { assert(is_truncated(E)); oob_str = true }
+    assert(oob_str)
+    let oob_arr = false
+    oob.read_array_header() ! { assert(is_truncated(E)); oob_arr = true }
+    assert(oob_arr)
+}
+
+test "Zero-allocation validate() and validate_all()" {
+    let valid = msgpack.encode(StreamRecord { id: 9, name: "val", score: 1.0 })
+    msgpack.validate(valid) ! panic(E.message)
+
+    // Trailing data rejected by validate(), accepted by validate_all()
+    let two = valid + msgpack.encode(42)
+    let trailing = false
+    msgpack.validate(two) ! {
+        assert(is_trailing_data(E) && E.offset == valid.bytes)
+        trailing = true
+    }
+    assert(trailing)
+    let count = msgpack.validate_all(two) ! panic(E.message)
+    assert(count == 2)
+    assert((msgpack.validate_all("") ! panic(E.message)) == 0)
+
+    // Invalid 0xc1 rejected
+    let bad = false
+    msgpack.validate(from_hex("9201c1")) ! {
+        assert(is_invalid_format(E) && E.offset == 2)
+        bad = true
+    }
+    assert(bad)
+
+    // UTF-8 validation in validate()
+    let bad_utf8_wire = from_hex("a2fffe") // fixstr(2) with invalid UTF-8
+    msgpack.validate(bad_utf8_wire) ! panic(E.message) // default validate_utf8 = false
+    let utf8_err = false
+    msgpack.validate(bad_utf8_wire, msgpack.DecodeOptions { validate_utf8: true }) ! {
+        assert(is_invalid_format(E))
+        utf8_err = true
+    }
+    assert(utf8_err)
+}
+
+test "Zero-allocation encode_in[T] and fallible try_encode / try_encode_buffer / try_encode_into" {
+    let rec = StreamRecord { id: 77, name: "fast", score: 3.25 }
+    let expected = msgpack.encode(rec)
+
+    // Exact-size stack buffer succeeds
+    let stack_buf: [u8 x 128] = { 0... }
+    let slice: local mut &[u8] = &stack_buf
+    let written = msgpack.encode_in(rec, slice) ! panic(E.message)
+    assert(written == expected.bytes)
+    assert(slice.view(0, written).equals(expected))
+
+    // Exact-size slice matches byte for byte
+    let exact = [u8]{ 0 x expected.bytes }
+    let n_exact = msgpack.encode_in(rec, exact) ! panic(E.message)
+    assert(n_exact == expected.bytes && exact.equals(expected))
+
+    // 1 byte too small throws .truncated
+    let tiny = [u8]{ 0 x expected.bytes - 1 }
+    let too_small = false
+    msgpack.encode_in(rec, tiny) ! {
+        assert(is_truncated(E))
+        too_small = true
+    }
+    assert(too_small)
+
+    // try_encode succeeds on valid values
+    let tried = msgpack.try_encode(rec) ! panic(E.message)
+    assert(tried == expected)
+
+    // try_encode throws .depth_limit on cyclic Value, cyclic class, and cyclic Array
+    let cyc_arr = Array[msgpack.Value]{}
+    let cyc_val = msgpack.Value.from_array(cyc_arr)
+    cyc_arr.append(cyc_val)
+    let cyc_err = false
+    msgpack.try_encode(cyc_val) ! {
+        assert(is_depth_limit(E))
+        cyc_err = true
+    }
+    assert(cyc_err)
+
+    // encode_in also throws .depth_limit on cycles
+    let cyc_in_err = false
+    msgpack.encode_in(cyc_val, slice) ! {
+        assert(is_depth_limit(E))
+        cyc_in_err = true
+    }
+    assert(cyc_in_err)
+
+    // try_encode_buffer rolls back ByteBuffer on error
+    let reuse = ByteBuffer.new(64)
+    reuse.write("prefix")
+    let buf_err = false
+    msgpack.try_encode_buffer(cyc_val, reuse) ! {
+        assert(is_depth_limit(E))
+        buf_err = true
+    }
+    assert(buf_err && reuse.to_string() == "prefix")
+
+    // Encoder.try_encode rolls back on error
+    let enc = msgpack.Encoder.new()
+    enc.write_int(1)
+    let enc_err = false
+    enc.try_encode(cyc_val) ! {
+        assert(is_depth_limit(E))
+        enc_err = true
+    }
+    assert(enc_err && enc.length == 1 && enc.to_string() == "\x01")
+}
+
+test "Partial-write io.Writer handling in encode_into and try_encode_into" {
+    let payload = StreamRecord { id: 555, name: "chunked-output", score: 9.5 }
+    let expected = msgpack.encode(payload)
+
+    // 1-byte-at-a-time partial writer must write complete payload
+    let cw = ChunkedWriter { max_per_write: 1 }
+    let written = msgpack.encode_into(payload, cw) ! panic("encode_into failed")
+    assert(written == expected.bytes)
+    assert(cw.calls == expected.bytes)
+    assert(cw.buf.to_string() == expected)
+
+    // Zero-progress writer throws io.IoError.write
+    let zw = ZeroProgressWriter {}
+    let zero_failed = false
+    msgpack.encode_into(payload, zw) ! {
+        assert(E == .write)
+        zero_failed = true
+    }
+    assert(zero_failed)
+
+    // try_encode_into with chunked writer succeeds
+    let cw2 = ChunkedWriter { max_per_write: 3 }
+    let nw2 = msgpack.try_encode_into(payload, cw2) ! panic(E.message)
+    assert(nw2 == expected.bytes && cw2.buf.to_string() == expected)
+
+    // try_encode_into propagates io.IoError as StreamError.io
+    let fw = FailingWriter {}
+    let io_failed = false
+    msgpack.try_encode_into(payload, fw) ! {
+        assert(E.is_io && !E.is_msgpack)
+        io_failed = true
+    }
+    assert(io_failed)
+
+    // try_encode_into with ByteBuffer rolls back on encoding error
+    let cyc = Array[msgpack.Value]{}
+    let cyc_v = msgpack.Value.from_array(cyc)
+    cyc.append(cyc_v)
+    let rb = ByteBuffer.new(32)
+    rb.write("keep")
+    let rb_failed = false
+    msgpack.try_encode_into(cyc_v, rb) ! {
+        assert(E.is_msgpack && !E.is_io)
+        rb_failed = true
+    }
+    assert(rb_failed && rb.to_string() == "keep")
+    assert(io_failed)
+}
+
+test "io.Reader-backed StreamDecoder, decode_from, and decode_from_to" {
+    let enc = msgpack.Encoder.new()
+    enc.encode(StreamRecord { id: 1, name: "alpha", score: 1.5 })
+    enc.encode(StreamRecord { id: 2, name: "beta", score: 2.5 })
+    enc.encode(repeat_byte('L', 10000)) // spans multiple read chunks
+    enc.encode(Array[int]{ 10, 20, 30 })
+    let stream = enc.into_string()
+
+    // Read 1 byte at a time via ChunkedReader
+    let reader = ChunkedReader { data: stream, max_per_read: 1 }
+    let sd = msgpack.StreamDecoder.new(reader)
+
+    let r1 = sd.next_to[StreamRecord]() ! panic(E.message)
+    assert(isset(r1) && r1.id == 1 && r1.name == "alpha" && r1.score == 1.5)
+
+    // Skip second record
+    let skipped = sd.skip() ! panic(E.message)
+    assert(skipped)
+
+    // Decode large 10KB string across buffer refills
+    let big = sd.next() ! panic(E.message)
+    assert(isset(big) && big.is_str && big.str.bytes == 10000)
+
+    // Decode final array directly
+    let arr = sd.decode_to[Array[int]]() ! panic(E.message)
+    assert(arr.length == 3 && arr[2] == 30)
+
+    // Clean EOF returns null / false
+    let eof_val = sd.next() ! panic(E.message)
+    assert(!isset(eof_val))
+    assert(!(sd.skip() ! panic(E.message)))
+    assert(sd.bytes_consumed == stream.bytes)
+
+    // decode_from and decode_from_to convenience helpers
+    let one = msgpack.encode(StreamRecord { id: 99, name: "single", score: 4.0 })
+    let dv = msgpack.decode_from(ByteReader.new(one)) ! panic(E.message)
+    assert(dv["id"].uint == 99)
+    let dt = msgpack.decode_from_to[StreamRecord](ByteReader.new(one)) ! panic(E.message)
+    assert(dt.id == 99 && dt.name == "single")
+
+    // Underlying I/O error propagates as StreamError.io
+    let bad_reader = ChunkedReader { data: stream, max_per_read: 2, fail_at: 4, fail_err: .timeout }
+    let sd_err = msgpack.StreamDecoder.new(bad_reader)
+    let got_io = false
+    sd_err.decode() ! {
+        assert(E.is_io)
+        got_io = true
+    }
+    assert(got_io)
+
+    // Hostile 4 GiB str header rejected immediately with max_string_bytes before reading payload
+    let hostile = ChunkedReader { data: from_hex("dbffffffff"), max_per_read: 5 }
+    let sd_hostile = msgpack.StreamDecoder.new(hostile)
+    let got_limit = false
+    sd_hostile.decode() ! {
+        assert(E.is_msgpack)
+        got_limit = true
+    }
+    assert(got_limit)
+}

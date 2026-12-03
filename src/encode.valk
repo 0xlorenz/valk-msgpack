@@ -3,32 +3,105 @@ use valk.mem
 
 /// Encodes `value` into MessagePack bytes.
 ///
-/// Accepts a `Value` or any supported Valk type: primitives, `String`, `Binary`, `Ext`,
-/// `Timestamp`, `time.DateTime`, nullable types, arrays, maps, sets, deques, enums,
-/// structs, and classes (with `$tag(msgpack: ...)` and `$tag(omitempty)` support).
+/// Accepts a `Value` or any supported Valk type: primitives, `String`, `Binary`, `ByteBuffer`,
+/// `Ext`, `Timestamp`, `time.DateTime`, nullable types, arrays, maps, sets, deques, enums
+/// (signed/unsigned integer or String-backed), structs, and classes (with `$tag(msgpack: ...)`
+/// and `$tag(omitempty)` support).
+///
+/// Replaces cyclic references or values exceeding `MAX_DEPTH` with `nil`. Use `try_encode()`
+/// if you want errors instead of silent `nil` substitution.
 + fn encode[T](value: T) String {
     let buf = ByteBuffer.new(128)
-    let stack = Array[uint]{}
-    write_typed(value, buf, 0, stack)
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    write_typed(value, buf, 0, s, 0)
     return buf.into_string()
+}
+
+/// Fallibly encodes `value` into MessagePack bytes.
+///
+/// Unlike `encode()`, throws `.depth_limit` on cyclic references or containers exceeding
+/// `max_depth`, and `.invalid_format` on invalid `Timestamp` nanoseconds or payloads exceeding
+/// the 4 GiB MessagePack wire limit.
++ fn try_encode(value: $T, max_depth: uint (MAX_DEPTH)) String !Error {
+    let buf = ByteBuffer.new(128)
+    let lim = clamp_depth(max_depth)
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    let overflow: ?Array[uint] = null
+    try_write_typed(value, buf, 0, lim, s, &overflow, 0) !>
+    return buf.into_string()
+}
+
+/// Encodes `value` directly into the caller-provided mutable byte slice `out` without heap
+/// allocations (for built-in types), returning the number of bytes written.
+///
+/// Throws `.truncated` if `out` is too small, `.depth_limit` on cycles or nesting deeper than
+/// `max_depth`, and `.invalid_format` on invalid `Timestamp` nanoseconds or oversized lengths.
++ fn encode_in(value: $T, out: local mut &[u8], max_depth: uint (MAX_DEPTH)) uint !Error {
+    let pos: uint = 0
+    let lim = clamp_depth(max_depth)
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    let overflow: ?Array[uint] = null
+    write_typed_in(value, out, &pos, 0, lim, s, &overflow, 0) !>
+    return pos
 }
 
 /// Encodes `value` into MessagePack bytes and writes them to `out`, returning the byte count written.
 ///
 /// When `out` is a `ByteBuffer`, bytes are appended directly without an extra copy.
+/// For generic `io.Writer` targets, retries short writes until all bytes are written.
 + fn encode_into[T](value: T, out: io.Writer) uint !io.IoError {
     match out {
         ByteBuffer as buf => {
             let before = buf.length
-            let stack = Array[uint]{}
-            write_typed(value, buf, 0, stack)
+            let stack: [uint x MAX_DEPTH] = { 0... }
+            let s: local mut &[uint] = &stack
+            write_typed(value, buf, 0, s, 0)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(128)
-            let stack = Array[uint]{}
-            write_typed(value, buf, 0, stack)
-            return out.write(buf) !>
+            let stack: [uint x MAX_DEPTH] = { 0... }
+            let s: local mut &[uint] = &stack
+            write_typed(value, buf, 0, s, 0)
+            io.write_all(out, buf) !>
+            return buf.length
+        }
+    }
+}
+
+/// Fallibly encodes `value` and appends the bytes to `out`, returning the byte count written.
+///
+/// If encoding fails, `out` is truncated back to its original length before returning the error.
++ fn try_encode_buffer(value: $T, out: ByteBuffer, max_depth: uint (MAX_DEPTH)) uint !Error {
+    let before = out.length
+    let lim = clamp_depth(max_depth)
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    let overflow: ?Array[uint] = null
+    try_write_typed(value, out, 0, lim, s, &overflow, 0) ! {
+        out.truncate(before)
+        throw E
+    }
+    return out.length - before
+}
+
+/// Fallibly encodes `value` and writes all bytes to `out`, returning the byte count written.
+///
+/// Retries short writes on generic `io.Writer` targets and rolls back `ByteBuffer` targets on
+/// encoding error.
++ fn try_encode_into(value: $T, out: io.Writer, max_depth: uint (MAX_DEPTH)) uint !StreamError {
+    match out {
+        ByteBuffer as buf => {
+            return try_encode_buffer(value, buf, max_depth) ! throw .msgpack(E)
+        }
+        default => {
+            let buf = ByteBuffer.new(128)
+            try_encode_buffer(value, buf, max_depth) ! throw .msgpack(E)
+            io.write_all(out, buf) ! throw .io(E)
+            return buf.length
         }
     }
 }
@@ -53,8 +126,14 @@ use valk.mem
 
     /// Encodes `value` and appends it to the stream.
     + fn encode[T](value: T) {
-        let stack = Array[uint]{}
-        write_typed(value, this.buffer, 0, stack)
+        let stack: [uint x MAX_DEPTH] = { 0... }
+        let s: local mut &[uint] = &stack
+        write_typed(value, this.buffer, 0, s, 0)
+    }
+
+    /// Fallibly encodes `value` and appends it to the stream; rolls back on error.
+    + fn try_encode(value: $T, max_depth: uint (MAX_DEPTH)) !Error {
+        try_encode_buffer(value, this.buffer, max_depth) !>
     }
 
     /// Writes a MessagePack `nil` (`0xc0`).
@@ -92,9 +171,19 @@ use valk.mem
         write_str(this.buffer, v)
     }
 
+    /// Writes only the string header for `len` upcoming UTF-8 bytes (`fixstr` / `str 8` / `str 16` / `str 32`).
+    + fn write_str_header(len: uint) {
+        write_str_header(this.buffer, len)
+    }
+
     /// Writes raw binary bytes (`bin 8` / `bin 16` / `bin 32`).
     + fn write_bin(v: local &[u8]) {
         write_bin(this.buffer, v)
+    }
+
+    /// Writes only the binary header for `len` upcoming bytes (`bin 8` / `bin 16` / `bin 32`).
+    + fn write_bin_header(len: uint) {
+        write_bin_header(this.buffer, len)
     }
 
     /// Writes an array header for `count` upcoming elements (`fixarray` / `array 16` / `array 32`).
@@ -112,14 +201,29 @@ use valk.mem
         write_ext(this.buffer, ext_type, data)
     }
 
+    /// Writes only the extension header (`fixext 1/2/4/8/16` or `ext 8/16/32`) and type code for `len` upcoming bytes.
+    + fn write_ext_header(ext_type: i8, len: uint) {
+        write_ext_header(this.buffer, ext_type, len)
+    }
+
     /// Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
     + fn write_timestamp(ts: Timestamp) {
         write_timestamp(this.buffer, ts)
     }
 
+    /// Appends raw pre-encoded MessagePack bytes (or payload bytes following a `write_*_header` call) verbatim.
+    + fn write_raw(data: local &[u8]) {
+        if data.length > 0 : this.buffer.write(data)
+    }
+
     /// Returns the number of bytes written so far.
     + get length: uint {
         return this.buffer.length
+    }
+
+    /// Returns a zero-copy read-only byte view of the encoded bytes so far.
+    + fn view() &[u8] {
+        return this.buffer.view(0, this.buffer.length)
     }
 
     /// Copies the encoded bytes into a new `String`.
@@ -137,6 +241,64 @@ use valk.mem
         this.buffer.clear()
     }
 }
+
+// ============================================================================
+// Cycle detection helpers (zero-allocation stack up to MAX_DEPTH)
+// ============================================================================
+
+fn pointer_identity[T](value: T) uint $inline {
+    #if T.$is_pointer
+    @unsafe
+    return mem.identity(value.@cast(ptr))
+    #else
+    #error "pointer_identity requires a pointer type"
+    #end
+}
+
+fn cycle_contains_fixed(stack: local &[uint], stack_len: uint, id: uint) bool $inline {
+    let i: uint = 0
+    while i < stack_len {
+        if (stack.get(i) !? 0) == id : return true
+        i++
+    }
+    return false
+}
+
+fn cycle_push_checked(stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint, id: uint) bool {
+    let fixed_lim = stack_len < stack.length ? stack_len : stack.length
+    let i: uint = 0
+    while i < fixed_lim {
+        if (stack.get(i) !? 0) == id : return false
+        i++
+    }
+    if stack_len > stack.length {
+        let ov = overflow[0]
+        if isset(ov) && ov.contains(id) : return false
+    }
+    if stack_len < stack.length {
+        stack.set(stack_len, id) _
+    } else {
+        let ov = overflow[0]
+        if !isset(ov) {
+            let fresh = Array[uint]{ id }
+            overflow[0] = fresh
+        } else {
+            ov.append(id)
+        }
+    }
+    return true
+}
+
+fn cycle_pop_checked(stack: local &[uint], overflow: local mut &?Array[uint], stack_len: uint) $inline {
+    if stack_len >= stack.length {
+        let ov = overflow[0]
+        if isset(ov) : ov.pop_last() _
+    }
+}
+
+// ============================================================================
+// ByteBuffer wire writers (infallible + fallible)
+// ============================================================================
 
 fn write_nil(buf: ByteBuffer) $inline {
     buf.write_byte(0xc0)
@@ -197,7 +359,7 @@ fn write_f64(buf: ByteBuffer, v: f64) {
     buf.write_f64_be(v)
 }
 
-fn write_str_header(buf: ByteBuffer, len: uint) {
+fn try_write_str_header(buf: ByteBuffer, len: uint) !Error {
     if len <= 31 {
         buf.write_byte((0xa0 | len).to(u8))
     } else if len <= 0xff {
@@ -210,8 +372,17 @@ fn write_str_header(buf: ByteBuffer, len: uint) {
         buf.write_byte(0xdb)
         buf.write_u32_be(len.to(u32))
     } else {
-        panic("MessagePack str exceeds 4 GiB limit")
+        throw .invalid_format("MessagePack str exceeds 4 GiB limit", 0)
     }
+}
+
+fn write_str_header(buf: ByteBuffer, len: uint) {
+    try_write_str_header(buf, len) ! panic(E.message)
+}
+
+fn try_write_str(buf: ByteBuffer, s: local &[u8]) !Error {
+    try_write_str_header(buf, s.length) !>
+    if s.length > 0 : buf.write(s)
 }
 
 fn write_str(buf: ByteBuffer, s: local &[u8]) {
@@ -219,7 +390,7 @@ fn write_str(buf: ByteBuffer, s: local &[u8]) {
     if s.length > 0 : buf.write(s)
 }
 
-fn write_bin_header(buf: ByteBuffer, len: uint) {
+fn try_write_bin_header(buf: ByteBuffer, len: uint) !Error {
     if len <= 0xff {
         buf.write_byte(0xc4)
         buf.write_byte(len.to(u8))
@@ -230,8 +401,17 @@ fn write_bin_header(buf: ByteBuffer, len: uint) {
         buf.write_byte(0xc6)
         buf.write_u32_be(len.to(u32))
     } else {
-        panic("MessagePack bin exceeds 4 GiB limit")
+        throw .invalid_format("MessagePack bin exceeds 4 GiB limit", 0)
     }
+}
+
+fn write_bin_header(buf: ByteBuffer, len: uint) {
+    try_write_bin_header(buf, len) ! panic(E.message)
+}
+
+fn try_write_bin(buf: ByteBuffer, b: local &[u8]) !Error {
+    try_write_bin_header(buf, b.length) !>
+    if b.length > 0 : buf.write(b)
 }
 
 fn write_bin(buf: ByteBuffer, b: local &[u8]) {
@@ -239,7 +419,7 @@ fn write_bin(buf: ByteBuffer, b: local &[u8]) {
     if b.length > 0 : buf.write(b)
 }
 
-fn write_array_header(buf: ByteBuffer, len: uint) {
+fn try_write_array_header(buf: ByteBuffer, len: uint) !Error {
     if len <= 15 {
         buf.write_byte((0x90 | len).to(u8))
     } else if len <= 0xffff {
@@ -249,11 +429,15 @@ fn write_array_header(buf: ByteBuffer, len: uint) {
         buf.write_byte(0xdd)
         buf.write_u32_be(len.to(u32))
     } else {
-        panic("MessagePack array exceeds 2^32 - 1 elements")
+        throw .invalid_format("MessagePack array exceeds 2^32 - 1 elements", 0)
     }
 }
 
-fn write_map_header(buf: ByteBuffer, len: uint) {
+fn write_array_header(buf: ByteBuffer, len: uint) {
+    try_write_array_header(buf, len) ! panic(E.message)
+}
+
+fn try_write_map_header(buf: ByteBuffer, len: uint) !Error {
     if len <= 15 {
         buf.write_byte((0x80 | len).to(u8))
     } else if len <= 0xffff {
@@ -263,12 +447,15 @@ fn write_map_header(buf: ByteBuffer, len: uint) {
         buf.write_byte(0xdf)
         buf.write_u32_be(len.to(u32))
     } else {
-        panic("MessagePack map exceeds 2^32 - 1 entries")
+        throw .invalid_format("MessagePack map exceeds 2^32 - 1 entries", 0)
     }
 }
 
-fn write_ext(buf: ByteBuffer, ext_type: i8, data: local &[u8]) {
-    let len = data.length
+fn write_map_header(buf: ByteBuffer, len: uint) {
+    try_write_map_header(buf, len) ! panic(E.message)
+}
+
+fn try_write_ext_header(buf: ByteBuffer, ext_type: i8, len: uint) !Error {
     if len == 1 {
         buf.write_byte(0xd4)
     } else if len == 2 {
@@ -289,27 +476,55 @@ fn write_ext(buf: ByteBuffer, ext_type: i8, data: local &[u8]) {
         buf.write_byte(0xc9)
         buf.write_u32_be(len.to(u32))
     } else {
-        panic("MessagePack ext exceeds 4 GiB limit")
+        throw .invalid_format("MessagePack ext exceeds 4 GiB limit", 0)
     }
     buf.write_byte(ext_type.to(u8))
-    if len > 0 : buf.write(data)
+}
+
+fn write_ext_header(buf: ByteBuffer, ext_type: i8, len: uint) {
+    try_write_ext_header(buf, ext_type, len) ! panic(E.message)
+}
+
+fn try_write_ext(buf: ByteBuffer, ext_type: i8, data: local &[u8]) !Error {
+    try_write_ext_header(buf, ext_type, data.length) !>
+    if data.length > 0 : buf.write(data)
+}
+
+fn write_ext(buf: ByteBuffer, ext_type: i8, data: local &[u8]) {
+    write_ext_header(buf, ext_type, data.length)
+    if data.length > 0 : buf.write(data)
+}
+
+/// Allocation-free timestamp encoding directly into `buf` (6, 10, or 15 bytes).
+fn try_write_timestamp(buf: ByteBuffer, ts: Timestamp) !Error {
+    if ts.nanoseconds > MAX_TIMESTAMP_NANOS {
+        throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+    }
+    if ts.seconds >= 0 && ts.seconds <= 0x3ffffffff {
+        let data64: u64 = (ts.nanoseconds.to(u64) << 34) | ts.seconds.to(u64)
+        if (data64 & 0xffffffff00000000) == 0 {
+            buf.write_byte(0xd6) // fixext 4
+            buf.write_byte(0xff) // ext type -1
+            buf.write_u32_be(data64.to(u32))
+        } else {
+            buf.write_byte(0xd7) // fixext 8
+            buf.write_byte(0xff) // ext type -1
+            buf.write_u64_be(data64)
+        }
+    } else {
+        buf.write_byte(0xc7) // ext 8
+        buf.write_byte(12)   // length 12
+        buf.write_byte(0xff) // ext type -1
+        buf.write_u32_be(ts.nanoseconds)
+        buf.write_u64_be(ts.seconds.to(u64))
+    }
 }
 
 fn write_timestamp(buf: ByteBuffer, ts: Timestamp) {
-    let ext = ts.to_ext()
-    write_ext(buf, ext.type, ext.data)
+    try_write_timestamp(buf, ts) ! panic(E.message)
 }
 
-fn pointer_identity[T](value: T) uint $inline {
-    #if T.$is_pointer
-    @unsafe
-    return mem.identity(value.@cast(ptr))
-    #else
-    #error "pointer_identity requires a pointer type"
-    #end
-}
-
-fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: Array[uint]) {
+fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
     match v.kind {
         Kind.nil => write_nil(buf)
         Kind.bool => write_bool(buf, v.bool)
@@ -332,16 +547,15 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: Array[uint]) {
             }
             let items = v.array
             let node = pointer_identity(items)
-            if stack.contains(node) {
+            if cycle_contains_fixed(stack, stack_len, node) {
                 write_nil(buf)
                 return
             }
-            stack.append(node)
+            if stack_len < stack.length : stack.set(stack_len, node) _
             write_array_header(buf, items.length)
             each items as item {
-                write_value(item, buf, depth + 1, stack)
+                write_value(item, buf, depth + 1, stack, stack_len + 1)
             }
-            stack.pop_last() _
         }
         Kind.map => {
             if depth >= MAX_DEPTH {
@@ -350,17 +564,377 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: Array[uint]) {
             }
             let items = v.entries
             let node = pointer_identity(items)
-            if stack.contains(node) {
+            if cycle_contains_fixed(stack, stack_len, node) {
                 write_nil(buf)
                 return
             }
-            stack.append(node)
+            if stack_len < stack.length : stack.set(stack_len, node) _
             write_map_header(buf, items.length)
             each items as entry {
-                write_value(entry.key, buf, depth + 1, stack)
-                write_value(entry.value, buf, depth + 1, stack)
+                write_value(entry.key, buf, depth + 1, stack, stack_len + 1)
+                write_value(entry.value, buf, depth + 1, stack, stack_len + 1)
             }
-            stack.pop_last() _
+        }
+    }
+}
+
+fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    match v.kind {
+        Kind.nil => write_nil(buf)
+        Kind.bool => write_bool(buf, v.bool)
+        Kind.int => write_int(buf, v.int)
+        Kind.uint => write_uint(buf, v.uint)
+        Kind.float => {
+            if v.is_float32 : write_f32(buf, v.float32)
+            else : write_f64(buf, v.float)
+        }
+        Kind.str => try_write_str(buf, v.str) !>
+        Kind.bin => try_write_bin(buf, v.bin) !>
+        Kind.ext => {
+            let ext = v.ext
+            try_write_ext(buf, ext.type, ext.data) !>
+        }
+        Kind.array => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+            }
+            let items = v.array
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding array", 0)
+            }
+            try_write_array_header(buf, items.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each items as item {
+                try_write_value(item, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+        Kind.map => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+            }
+            let items = v.entries
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding map", 0)
+            }
+            try_write_map_header(buf, items.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each items as entry {
+                try_write_value(entry.key, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                try_write_value(entry.value, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+    }
+}
+
+// ============================================================================
+// Zero-allocation fixed-slice wire writers (for encode_in)
+// ============================================================================
+
+fn slice_write_byte(out: local mut &[u8], pos: local mut &uint, b: u8) !Error $inline {
+    let p = pos[0]
+    if p >= out.length {
+        throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    }
+    out.set(p, b) ! throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    pos[0] = p + 1
+}
+
+fn slice_write_u16_be(out: local mut &[u8], pos: local mut &uint, v: u16) !Error {
+    let p = pos[0]
+    if p > out.length || out.length - p < 2 {
+        throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    }
+    out.set(p, (v >> 8).to(u8)) _
+    out.set(p + 1, (v & 0xff).to(u8)) _
+    pos[0] = p + 2
+}
+
+fn slice_write_u32_be(out: local mut &[u8], pos: local mut &uint, v: u32) !Error {
+    let p = pos[0]
+    if p > out.length || out.length - p < 4 {
+        throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    }
+    out.set(p, (v >> 24).to(u8)) _
+    out.set(p + 1, ((v >> 16) & 0xff).to(u8)) _
+    out.set(p + 2, ((v >> 8) & 0xff).to(u8)) _
+    out.set(p + 3, (v & 0xff).to(u8)) _
+    pos[0] = p + 4
+}
+
+fn slice_write_u64_be(out: local mut &[u8], pos: local mut &uint, v: u64) !Error {
+    let p = pos[0]
+    if p > out.length || out.length - p < 8 {
+        throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    }
+    slice_write_u32_be(out, pos, (v >> 32).to(u32)) !>
+    slice_write_u32_be(out, pos, (v & 0xffffffff).to(u32)) !>
+}
+
+fn slice_write_bytes(out: local mut &[u8], pos: local mut &uint, src: local &[u8]) !Error {
+    let len = src.length
+    if len == 0 : return
+    let p = pos[0]
+    if p > out.length || len > out.length - p {
+        throw .truncated("Output buffer too small for encoded MessagePack value", p)
+    }
+    mem.move(src, out.view(p, len))
+    pos[0] = p + len
+}
+
+fn slice_write_nil(out: local mut &[u8], pos: local mut &uint) !Error $inline {
+    slice_write_byte(out, pos, 0xc0) !>
+}
+
+fn slice_write_bool(out: local mut &[u8], pos: local mut &uint, v: bool) !Error $inline {
+    slice_write_byte(out, pos, v ? 0xc3 : 0xc2) !>
+}
+
+fn slice_write_uint(out: local mut &[u8], pos: local mut &uint, v: u64) !Error {
+    if v <= 0x7f {
+        slice_write_byte(out, pos, v.to(u8)) !>
+    } else if v <= 0xff {
+        slice_write_byte(out, pos, 0xcc) !>
+        slice_write_byte(out, pos, v.to(u8)) !>
+    } else if v <= 0xffff {
+        slice_write_byte(out, pos, 0xcd) !>
+        slice_write_u16_be(out, pos, v.to(u16)) !>
+    } else if v <= 0xffffffff {
+        slice_write_byte(out, pos, 0xce) !>
+        slice_write_u32_be(out, pos, v.to(u32)) !>
+    } else {
+        slice_write_byte(out, pos, 0xcf) !>
+        slice_write_u64_be(out, pos, v) !>
+    }
+}
+
+fn slice_write_int(out: local mut &[u8], pos: local mut &uint, v: i64) !Error {
+    if v >= 0 {
+        slice_write_uint(out, pos, v.to(u64)) !>
+        return
+    }
+    if v >= -32 {
+        slice_write_byte(out, pos, v.to(i8).to(u8)) !>
+    } else if v >= -128 {
+        slice_write_byte(out, pos, 0xd0) !>
+        slice_write_byte(out, pos, v.to(i8).to(u8)) !>
+    } else if v >= -32768 {
+        slice_write_byte(out, pos, 0xd1) !>
+        slice_write_u16_be(out, pos, v.to(i16).to(u16)) !>
+    } else if v >= -2147483648 {
+        slice_write_byte(out, pos, 0xd2) !>
+        slice_write_u32_be(out, pos, v.to(i32).to(u32)) !>
+    } else {
+        slice_write_byte(out, pos, 0xd3) !>
+        slice_write_u64_be(out, pos, v.to(u64)) !>
+    }
+}
+
+fn slice_write_f32(out: local mut &[u8], pos: local mut &uint, v: f32) !Error {
+    let bits = @ptrv(&v, u32)
+    slice_write_byte(out, pos, 0xca) !>
+    slice_write_u32_be(out, pos, bits) !>
+}
+
+fn slice_write_f64(out: local mut &[u8], pos: local mut &uint, v: f64) !Error {
+    let bits = @ptrv(&v, u64)
+    slice_write_byte(out, pos, 0xcb) !>
+    slice_write_u64_be(out, pos, bits) !>
+}
+
+fn slice_write_str(out: local mut &[u8], pos: local mut &uint, s: local &[u8]) !Error {
+    let len = s.length
+    if len <= 31 {
+        slice_write_byte(out, pos, (0xa0 | len).to(u8)) !>
+    } else if len <= 0xff {
+        slice_write_byte(out, pos, 0xd9) !>
+        slice_write_byte(out, pos, len.to(u8)) !>
+    } else if len <= 0xffff {
+        slice_write_byte(out, pos, 0xda) !>
+        slice_write_u16_be(out, pos, len.to(u16)) !>
+    } else if len <= 0xffffffff {
+        slice_write_byte(out, pos, 0xdb) !>
+        slice_write_u32_be(out, pos, len.to(u32)) !>
+    } else {
+        throw .invalid_format("MessagePack str exceeds 4 GiB limit", pos[0])
+    }
+    slice_write_bytes(out, pos, s) !>
+}
+
+fn slice_write_bin(out: local mut &[u8], pos: local mut &uint, b: local &[u8]) !Error {
+    let len = b.length
+    if len <= 0xff {
+        slice_write_byte(out, pos, 0xc4) !>
+        slice_write_byte(out, pos, len.to(u8)) !>
+    } else if len <= 0xffff {
+        slice_write_byte(out, pos, 0xc5) !>
+        slice_write_u16_be(out, pos, len.to(u16)) !>
+    } else if len <= 0xffffffff {
+        slice_write_byte(out, pos, 0xc6) !>
+        slice_write_u32_be(out, pos, len.to(u32)) !>
+    } else {
+        throw .invalid_format("MessagePack bin exceeds 4 GiB limit", pos[0])
+    }
+    slice_write_bytes(out, pos, b) !>
+}
+
+fn slice_write_array_header(out: local mut &[u8], pos: local mut &uint, len: uint) !Error {
+    if len <= 15 {
+        slice_write_byte(out, pos, (0x90 | len).to(u8)) !>
+    } else if len <= 0xffff {
+        slice_write_byte(out, pos, 0xdc) !>
+        slice_write_u16_be(out, pos, len.to(u16)) !>
+    } else if len <= 0xffffffff {
+        slice_write_byte(out, pos, 0xdd) !>
+        slice_write_u32_be(out, pos, len.to(u32)) !>
+    } else {
+        throw .invalid_format("MessagePack array exceeds 2^32 - 1 elements", pos[0])
+    }
+}
+
+fn slice_write_map_header(out: local mut &[u8], pos: local mut &uint, len: uint) !Error {
+    if len <= 15 {
+        slice_write_byte(out, pos, (0x80 | len).to(u8)) !>
+    } else if len <= 0xffff {
+        slice_write_byte(out, pos, 0xde) !>
+        slice_write_u16_be(out, pos, len.to(u16)) !>
+    } else if len <= 0xffffffff {
+        slice_write_byte(out, pos, 0xdf) !>
+        slice_write_u32_be(out, pos, len.to(u32)) !>
+    } else {
+        throw .invalid_format("MessagePack map exceeds 2^32 - 1 entries", pos[0])
+    }
+}
+
+fn slice_write_ext(out: local mut &[u8], pos: local mut &uint, ext_type: i8, data: local &[u8]) !Error {
+    let len = data.length
+    if len == 1 {
+        slice_write_byte(out, pos, 0xd4) !>
+    } else if len == 2 {
+        slice_write_byte(out, pos, 0xd5) !>
+    } else if len == 4 {
+        slice_write_byte(out, pos, 0xd6) !>
+    } else if len == 8 {
+        slice_write_byte(out, pos, 0xd7) !>
+    } else if len == 16 {
+        slice_write_byte(out, pos, 0xd8) !>
+    } else if len <= 0xff {
+        slice_write_byte(out, pos, 0xc7) !>
+        slice_write_byte(out, pos, len.to(u8)) !>
+    } else if len <= 0xffff {
+        slice_write_byte(out, pos, 0xc8) !>
+        slice_write_u16_be(out, pos, len.to(u16)) !>
+    } else if len <= 0xffffffff {
+        slice_write_byte(out, pos, 0xc9) !>
+        slice_write_u32_be(out, pos, len.to(u32)) !>
+    } else {
+        throw .invalid_format("MessagePack ext exceeds 4 GiB limit", pos[0])
+    }
+    slice_write_byte(out, pos, ext_type.to(u8)) !>
+    slice_write_bytes(out, pos, data) !>
+}
+
+fn slice_write_timestamp(out: local mut &[u8], pos: local mut &uint, ts: Timestamp) !Error {
+    if ts.nanoseconds > MAX_TIMESTAMP_NANOS {
+        throw .invalid_format("Timestamp nanoseconds must be <= 999999999", pos[0])
+    }
+    if ts.seconds >= 0 && ts.seconds <= 0x3ffffffff {
+        let data64: u64 = (ts.nanoseconds.to(u64) << 34) | ts.seconds.to(u64)
+        if (data64 & 0xffffffff00000000) == 0 {
+            slice_write_byte(out, pos, 0xd6) !>
+            slice_write_byte(out, pos, 0xff) !>
+            slice_write_u32_be(out, pos, data64.to(u32)) !>
+        } else {
+            slice_write_byte(out, pos, 0xd7) !>
+            slice_write_byte(out, pos, 0xff) !>
+            slice_write_u64_be(out, pos, data64) !>
+        }
+    } else {
+        slice_write_byte(out, pos, 0xc7) !>
+        slice_write_byte(out, pos, 12) !>
+        slice_write_byte(out, pos, 0xff) !>
+        slice_write_u32_be(out, pos, ts.nanoseconds) !>
+        slice_write_u64_be(out, pos, ts.seconds.to(u64)) !>
+    }
+}
+
+fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    match v.kind {
+        Kind.nil => slice_write_nil(out, pos) !>
+        Kind.bool => slice_write_bool(out, pos, v.bool) !>
+        Kind.int => slice_write_int(out, pos, v.int) !>
+        Kind.uint => slice_write_uint(out, pos, v.uint) !>
+        Kind.float => {
+            if v.is_float32 : slice_write_f32(out, pos, v.float32) !>
+            else : slice_write_f64(out, pos, v.float) !>
+        }
+        Kind.str => slice_write_str(out, pos, v.str) !>
+        Kind.bin => slice_write_bin(out, pos, v.bin) !>
+        Kind.ext => {
+            let ext = v.ext
+            slice_write_ext(out, pos, ext.type, ext.data) !>
+        }
+        Kind.array => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+            }
+            let items = v.array
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding array", pos[0])
+            }
+            slice_write_array_header(out, pos, items.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each items as item {
+                slice_write_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+        Kind.map => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+            }
+            let items = v.entries
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding map", pos[0])
+            }
+            slice_write_map_header(out, pos, items.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each items as entry {
+                slice_write_value(entry.key, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                slice_write_value(entry.value, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
         }
     }
 }

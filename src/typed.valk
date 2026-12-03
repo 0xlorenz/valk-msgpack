@@ -3,14 +3,17 @@ use valk.time
 
 @ignore_access
 
-/// Converts any supported Valk value into a MessagePack `Value`.
+/// Converts any supported Valk value directly into a MessagePack `Value` without an
+/// intermediate wire encode/decode round-trip.
 ///
-/// Supports primitives, strings, `Binary`, `Ext`, `Timestamp`, `time.DateTime`, `json.Value`,
-/// nullables, containers (`Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`), enums,
-/// structs, and classes (honoring `$tag(msgpack: ...)` and `$tag(omitempty)`).
+/// Supports primitives, strings, `Binary`, `ByteBuffer`, `Ext`, `Timestamp`, `time.DateTime`,
+/// `json.Value`, nullables, containers (`Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`),
+/// enums (signed/unsigned integer and String-backed), structs, and classes (honoring
+/// `$tag(msgpack: ...)` and `$tag(omitempty)`).
 + fn from[T](data: T) Value {
-    let encoded = encode(data)
-    return decode(encoded) !? Value.nil()
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    return to_value_typed(data, 0, s, 0)
 }
 
 fn msgpack_is_empty[T](data: T) bool {
@@ -31,8 +34,20 @@ fn msgpack_is_empty[T](data: T) bool {
     return data.bytes == 0
     #elif T.$nonnull.$is_type_of(Binary)
     return data.data.bytes == 0
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    return data.length == 0
     #elif T.$has_method(is_msgpack_empty)
     return data.is_msgpack_empty()
+    #elif T.$nonnull.$is_enum
+    #if T.$is_integer
+    #if T.$is_signed
+    return data.to(i64) == 0
+    #else
+    return data.to(u64) == 0
+    #end
+    #else
+    return data.to(String).bytes == 0
+    #end
     #elif T.$is_bool
     return !data
     #elif T.$is_integer
@@ -48,22 +63,194 @@ fn msgpack_is_empty[T](data: T) bool {
     #end
 }
 
-fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: Array[uint]) {
+// ============================================================================
+// Direct T -> Value conversion (for msgpack.from[T])
+// ============================================================================
+
+fn to_value_typed[T](data: T, depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+    if !isset(data) : return Value.nil()
+
+    #if T.$nonnull.$is_type_of(Value)
+    return data
+    #elif T.$nonnull.$is_type_of(Array[Value])
+    return Value.from_array(data)
+    #elif T.$nonnull.$is_type_of(Map[Value])
+    return Value.from_map(data)
+    #elif T.$nonnull.$is_type_of(String)
+    return Value.from_str(data)
+    #elif T.$nonnull.$is_type_of(Binary)
+    return Value.from_bin_string(data.data)
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    return Value.from_bin(data)
+    #elif T.$nonnull.$is_type_of(Ext)
+    return Value.from_ext_string(data.type, data.data)
+    #elif T.$nonnull.$is_type_of(Timestamp)
+    return Value.from_timestamp(data)
+    #elif T.$nonnull.$is_type_of(time.DateTime)
+    return Value.from_timestamp(Timestamp.from_datetime(data))
+    #elif T.$nonnull.$is_type_of(json.Value)
+    return json_to_value(data, depth, stack, stack_len)
+    #elif T.$has_method(to_msgpack)
+    return data.to_msgpack()
+    #elif T.$has_method(write_msgpack)
+    let buf = ByteBuffer.new(64)
+    data.write_msgpack(buf)
+    return decode(buf) !? Value.nil()
+    #elif T.$has_method(to_msgpack_value_auto)
+    return data.to_msgpack_value_auto(depth, stack, stack_len)
+    #elif T.$has_method(to_json_string)
+    return Value.from_str(data.to_json_string())
+    #elif T.$has_method(to_json_value)
+    return json_to_value(data.to_json_value(), depth, stack, stack_len)
+    #elif T.$nonnull.$is_enum
+    #if T.$is_integer
+    #if T.$is_signed
+    return Value.from_int(data.to(i64))
+    #else
+    let u = data.to(u64)
+    if u <= i64.$max.to(u64) : return Value.from_int(u.to(i64))
+    return Value.from_uint(u)
+    #end
+    #else
+    return Value.from_str(data.to(String))
+    #end
+    #elif T.$is_bool
+    return Value.from_bool(data)
+    #elif T.$is_integer
+    #if T.$is_signed
+    return Value.from_int(data.to(i64))
+    #else
+    let u = data.to(u64)
+    if u <= i64.$max.to(u64) : return Value.from_int(u.to(i64))
+    return Value.from_uint(u)
+    #end
+    #elif T.$is_float
+    #if size_of(T) == 4
+    return Value.from_f32(data.to(f32))
+    #else
+    return Value.from_f64(data.to(f64))
+    #end
+    #elif !T.$nonnull.$is_structural
+    return Value.nil()
+    #else
+    if depth >= MAX_DEPTH : return Value.nil()
+
+    let next_stack_len = stack_len
+    #if T.$is_pointer
+    let node = pointer_identity(data)
+    if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+    if stack_len < stack.length : stack.set(stack_len, node) _
+    next_stack_len = stack_len + 1
+    #end
+
+    let entries = Array[MapEntry]{}
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) {
+        entries.append(MapEntry {
+            key: Value.from_str(prop.$tag("msgpack", prop.name))
+            value: to_value_typed(prop, depth + 1, stack, next_stack_len)
+        })
+    }
+    #else
+    entries.append(MapEntry {
+        key: Value.from_str(prop.$tag("msgpack", prop.name))
+        value: to_value_typed(prop, depth + 1, stack, next_stack_len)
+    })
+    #end
+    #end
+    #end
+
+    return Value.from_entries(entries)
+    #end
+}
+
+fn json_to_value(val: json.Value, depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+    if depth >= MAX_DEPTH : return Value.nil()
+    match val {
+        null => return Value.nil()
+        bool as b => return Value.from_bool(b)
+        int as n => return Value.from_int(n.to(i64))
+        float as f => return Value.from_f64(f.to(f64))
+        String as s => return Value.from_str(s)
+        Array[json.Value] as arr => {
+            let node = pointer_identity(arr)
+            if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+            if stack_len < stack.length : stack.set(stack_len, node) _
+            let init_cap = arr.length < MAX_PREALLOC ? arr.length : MAX_PREALLOC
+            let items = Array[Value].new(init_cap)
+            each arr as item {
+                items.append(json_to_value(item, depth + 1, stack, stack_len + 1))
+            }
+            return Value.from_array(items)
+        }
+        Map[json.Value] as obj => {
+            let node = pointer_identity(obj)
+            if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+            if stack_len < stack.length : stack.set(stack_len, node) _
+            let init_cap = obj.length < MAX_PREALLOC ? obj.length : MAX_PREALLOC
+            let entries = Array[MapEntry].new(init_cap)
+            each obj as item, key {
+                entries.append(MapEntry {
+                    key: Value.from_str(key)
+                    value: json_to_value(item, depth + 1, stack, stack_len + 1)
+                })
+            }
+            return Value.from_entries(entries)
+        }
+    }
+}
+
+// ============================================================================
+// Infallible ByteBuffer encoder (encode / encode_into / Encoder.encode)
+// ============================================================================
+
+fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
     if !isset(data) {
         write_nil(output)
         return
     }
 
     #if T.$nonnull.$is_type_of(Value)
-    write_value(data, output, depth, stack)
+    write_value(data, output, depth, stack, stack_len)
     #elif T.$nonnull.$is_type_of(Array[Value])
-    write_value(Value.from_array(data), output, depth, stack)
+    if depth >= MAX_DEPTH {
+        write_nil(output)
+        return
+    }
+    let node = pointer_identity(data)
+    if cycle_contains_fixed(stack, stack_len, node) {
+        write_nil(output)
+        return
+    }
+    if stack_len < stack.length : stack.set(stack_len, node) _
+    write_array_header(output, data.length)
+    each data as item {
+        write_value(item, output, depth + 1, stack, stack_len + 1)
+    }
     #elif T.$nonnull.$is_type_of(Map[Value])
-    write_value(Value.from_map(data), output, depth, stack)
+    if depth >= MAX_DEPTH {
+        write_nil(output)
+        return
+    }
+    let node = pointer_identity(data)
+    if cycle_contains_fixed(stack, stack_len, node) {
+        write_nil(output)
+        return
+    }
+    if stack_len < stack.length : stack.set(stack_len, node) _
+    write_map_header(output, data.length)
+    each data as val, key {
+        write_str(output, key)
+        write_value(val, output, depth + 1, stack, stack_len + 1)
+    }
     #elif T.$nonnull.$is_type_of(String)
     write_str(output, data)
     #elif T.$nonnull.$is_type_of(Binary)
     write_bin(output, data.data)
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    write_bin(output, data)
     #elif T.$nonnull.$is_type_of(Ext)
     write_ext(output, data.type, data.data)
     #elif T.$nonnull.$is_type_of(Timestamp)
@@ -71,17 +258,27 @@ fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: Array[uint]) 
     #elif T.$nonnull.$is_type_of(time.DateTime)
     write_timestamp(output, Timestamp.from_datetime(data))
     #elif T.$nonnull.$is_type_of(json.Value)
-    write_json_value(data, output, depth)
+    write_json_value(data, output, depth, stack, stack_len)
     #elif T.$has_method(write_msgpack)
     data.write_msgpack(output)
     #elif T.$has_method(to_msgpack)
-    write_value(data.to_msgpack(), output, depth, stack)
+    write_value(data.to_msgpack(), output, depth, stack, stack_len)
     #elif T.$has_method(write_msgpack_auto)
-    data.write_msgpack_auto(output, depth, stack)
+    data.write_msgpack_auto(output, depth, stack, stack_len)
     #elif T.$has_method(to_json_string)
     write_str(output, data.to_json_string())
     #elif T.$has_method(to_json_value)
-    write_json_value(data.to_json_value(), output, depth)
+    write_json_value(data.to_json_value(), output, depth, stack, stack_len)
+    #elif T.$nonnull.$is_enum
+    #if T.$is_integer
+    #if T.$is_signed
+    write_int(output, data.to(i64))
+    #else
+    write_uint(output, data.to(u64))
+    #end
+    #else
+    write_str(output, data.to(String))
+    #end
     #elif T.$is_bool
     write_bool(output, data)
     #elif T.$is_integer
@@ -104,13 +301,15 @@ fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: Array[uint]) 
         return
     }
 
+    let next_stack_len = stack_len
     #if T.$is_pointer
     let node = pointer_identity(data)
-    if stack.contains(node) {
+    if cycle_contains_fixed(stack, stack_len, node) {
         write_nil(output)
         return
     }
-    stack.append(node)
+    if stack_len < stack.length : stack.set(stack_len, node) _
+    next_stack_len = stack_len + 1
     #end
 
     // Pass 1: count fields to write for the exact map header length
@@ -133,22 +332,376 @@ fn write_typed[T](data: T, output: ByteBuffer, depth: uint, stack: Array[uint]) 
     #if prop.$has_tag("omitempty")
     if !msgpack_is_empty(prop) {
         write_str(output, prop.$tag("msgpack", prop.name))
-        write_typed(prop, output, depth + 1, stack)
+        write_typed(prop, output, depth + 1, stack, next_stack_len)
     }
     #else
     write_str(output, prop.$tag("msgpack", prop.name))
-    write_typed(prop, output, depth + 1, stack)
+    write_typed(prop, output, depth + 1, stack, next_stack_len)
+    #end
+    #end
+    #end
+    #end
+}
+
+// ============================================================================
+// Fallible ByteBuffer encoder (try_encode / try_encode_buffer / try_encode_into)
+// ============================================================================
+
+fn try_write_typed[T](data: T, output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    if !isset(data) {
+        write_nil(output)
+        return
+    }
+
+    #if T.$nonnull.$is_type_of(Value)
+    try_write_value(data, output, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$nonnull.$is_type_of(Array[Value])
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+    }
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding array", 0)
+    }
+    try_write_array_header(output, data.length) ! {
+        cycle_pop_checked(stack, overflow, stack_len)
+        throw E
+    }
+    each data as item {
+        try_write_value(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+    }
+    cycle_pop_checked(stack, overflow, stack_len)
+    #elif T.$nonnull.$is_type_of(Map[Value])
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+    }
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding map", 0)
+    }
+    try_write_map_header(output, data.length) ! {
+        cycle_pop_checked(stack, overflow, stack_len)
+        throw E
+    }
+    each data as val, key {
+        try_write_str(output, key) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        try_write_value(val, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+    }
+    cycle_pop_checked(stack, overflow, stack_len)
+    #elif T.$nonnull.$is_type_of(String)
+    try_write_str(output, data) !>
+    #elif T.$nonnull.$is_type_of(Binary)
+    try_write_bin(output, data.data) !>
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    try_write_bin(output, data) !>
+    #elif T.$nonnull.$is_type_of(Ext)
+    try_write_ext(output, data.type, data.data) !>
+    #elif T.$nonnull.$is_type_of(Timestamp)
+    try_write_timestamp(output, data) !>
+    #elif T.$nonnull.$is_type_of(time.DateTime)
+    try_write_timestamp(output, Timestamp.from_datetime(data)) !>
+    #elif T.$nonnull.$is_type_of(json.Value)
+    try_write_json_value(data, output, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(write_msgpack)
+    data.write_msgpack(output)
+    #elif T.$has_method(to_msgpack)
+    try_write_value(data.to_msgpack(), output, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(try_write_msgpack_auto)
+    data.try_write_msgpack_auto(output, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(to_json_string)
+    try_write_str(output, data.to_json_string()) !>
+    #elif T.$has_method(to_json_value)
+    try_write_json_value(data.to_json_value(), output, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$nonnull.$is_enum
+    #if T.$is_integer
+    #if T.$is_signed
+    write_int(output, data.to(i64))
+    #else
+    write_uint(output, data.to(u64))
+    #end
+    #else
+    try_write_str(output, data.to(String)) !>
+    #end
+    #elif T.$is_bool
+    write_bool(output, data)
+    #elif T.$is_integer
+    #if T.$is_signed
+    write_int(output, data.to(i64))
+    #else
+    write_uint(output, data.to(u64))
+    #end
+    #elif T.$is_float
+    #if size_of(T) == 4
+    write_f32(output, data.to(f32))
+    #else
+    write_f64(output, data.to(f64))
+    #end
+    #elif !T.$nonnull.$is_structural
+    write_nil(output)
+    #else
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+    }
+
+    let next_stack_len = stack_len
+    #if T.$is_pointer
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding object", 0)
+    }
+    next_stack_len = stack_len + 1
+    #end
+
+    let count: uint = 0
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) : count++
+    #else
+    count++
+    #end
+    #end
+    #end
+
+    try_write_map_header(output, count) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
+
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) {
+        try_write_str(output, prop.$tag("msgpack", prop.name)) ! {
+            #if T.$is_pointer
+            cycle_pop_checked(stack, overflow, stack_len)
+            #end
+            throw E
+        }
+        try_write_typed(prop, output, depth + 1, max_depth, stack, overflow, next_stack_len) ! {
+            #if T.$is_pointer
+            cycle_pop_checked(stack, overflow, stack_len)
+            #end
+            throw E
+        }
+    }
+    #else
+    try_write_str(output, prop.$tag("msgpack", prop.name)) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
+    try_write_typed(prop, output, depth + 1, max_depth, stack, overflow, next_stack_len) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
     #end
     #end
     #end
 
     #if T.$is_pointer
-    stack.pop_last() _
+    cycle_pop_checked(stack, overflow, stack_len)
     #end
     #end
 }
 
-fn write_json_value(val: json.Value, output: ByteBuffer, depth: uint) {
+// ============================================================================
+// Zero-allocation fixed-slice typed encoder (for encode_in)
+// ============================================================================
+
+fn write_typed_in[T](data: T, out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    if !isset(data) {
+        slice_write_nil(out, pos) !>
+        return
+    }
+
+    #if T.$nonnull.$is_type_of(Value)
+    slice_write_value(data, out, pos, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$nonnull.$is_type_of(Array[Value])
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+    }
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding array", pos[0])
+    }
+    slice_write_array_header(out, pos, data.length) ! {
+        cycle_pop_checked(stack, overflow, stack_len)
+        throw E
+    }
+    each data as item {
+        slice_write_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+    }
+    cycle_pop_checked(stack, overflow, stack_len)
+    #elif T.$nonnull.$is_type_of(Map[Value])
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+    }
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding map", pos[0])
+    }
+    slice_write_map_header(out, pos, data.length) ! {
+        cycle_pop_checked(stack, overflow, stack_len)
+        throw E
+    }
+    each data as val, key {
+        slice_write_str(out, pos, key) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        slice_write_value(val, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+    }
+    cycle_pop_checked(stack, overflow, stack_len)
+    #elif T.$nonnull.$is_type_of(String)
+    slice_write_str(out, pos, data) !>
+    #elif T.$nonnull.$is_type_of(Binary)
+    slice_write_bin(out, pos, data.data) !>
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    slice_write_bin(out, pos, data) !>
+    #elif T.$nonnull.$is_type_of(Ext)
+    slice_write_ext(out, pos, data.type, data.data) !>
+    #elif T.$nonnull.$is_type_of(Timestamp)
+    slice_write_timestamp(out, pos, data) !>
+    #elif T.$nonnull.$is_type_of(time.DateTime)
+    slice_write_timestamp(out, pos, Timestamp.from_datetime(data)) !>
+    #elif T.$nonnull.$is_type_of(json.Value)
+    slice_write_json_value(data, out, pos, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(write_msgpack)
+    let tmp = ByteBuffer.new(64)
+    data.write_msgpack(tmp)
+    slice_write_bytes(out, pos, tmp) !>
+    #elif T.$has_method(to_msgpack)
+    slice_write_value(data.to_msgpack(), out, pos, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(write_msgpack_in_auto)
+    data.write_msgpack_in_auto(out, pos, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$has_method(to_json_string)
+    slice_write_str(out, pos, data.to_json_string()) !>
+    #elif T.$has_method(to_json_value)
+    slice_write_json_value(data.to_json_value(), out, pos, depth, max_depth, stack, overflow, stack_len) !>
+    #elif T.$nonnull.$is_enum
+    #if T.$is_integer
+    #if T.$is_signed
+    slice_write_int(out, pos, data.to(i64)) !>
+    #else
+    slice_write_uint(out, pos, data.to(u64)) !>
+    #end
+    #else
+    slice_write_str(out, pos, data.to(String)) !>
+    #end
+    #elif T.$is_bool
+    slice_write_bool(out, pos, data) !>
+    #elif T.$is_integer
+    #if T.$is_signed
+    slice_write_int(out, pos, data.to(i64)) !>
+    #else
+    slice_write_uint(out, pos, data.to(u64)) !>
+    #end
+    #elif T.$is_float
+    #if size_of(T) == 4
+    slice_write_f32(out, pos, data.to(f32)) !>
+    #else
+    slice_write_f64(out, pos, data.to(f64)) !>
+    #end
+    #elif !T.$nonnull.$is_structural
+    slice_write_nil(out, pos) !>
+    #else
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+    }
+
+    let next_stack_len = stack_len
+    #if T.$is_pointer
+    let node = pointer_identity(data)
+    if !cycle_push_checked(stack, overflow, stack_len, node) {
+        throw .depth_limit("Cyclic reference detected while encoding object", pos[0])
+    }
+    next_stack_len = stack_len + 1
+    #end
+
+    let count: uint = 0
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) : count++
+    #else
+    count++
+    #end
+    #end
+    #end
+
+    slice_write_map_header(out, pos, count) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
+
+    #loop object data as prop
+    #if prop.$tag("msgpack") != "-"
+    #if prop.$has_tag("omitempty")
+    if !msgpack_is_empty(prop) {
+        slice_write_str(out, pos, prop.$tag("msgpack", prop.name)) ! {
+            #if T.$is_pointer
+            cycle_pop_checked(stack, overflow, stack_len)
+            #end
+            throw E
+        }
+        write_typed_in(prop, out, pos, depth + 1, max_depth, stack, overflow, next_stack_len) ! {
+            #if T.$is_pointer
+            cycle_pop_checked(stack, overflow, stack_len)
+            #end
+            throw E
+        }
+    }
+    #else
+    slice_write_str(out, pos, prop.$tag("msgpack", prop.name)) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
+    write_typed_in(prop, out, pos, depth + 1, max_depth, stack, overflow, next_stack_len) ! {
+        #if T.$is_pointer
+        cycle_pop_checked(stack, overflow, stack_len)
+        #end
+        throw E
+    }
+    #end
+    #end
+    #end
+
+    #if T.$is_pointer
+    cycle_pop_checked(stack, overflow, stack_len)
+    #end
+    #end
+}
+
+// ============================================================================
+// json.Value interop (with cycle and depth guards)
+// ============================================================================
+
+fn write_json_value(val: json.Value, output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
     if depth >= MAX_DEPTH {
         write_nil(output)
         return
@@ -160,22 +713,142 @@ fn write_json_value(val: json.Value, output: ByteBuffer, depth: uint) {
         float as f => write_f64(output, f.to(f64))
         String as s => write_str(output, s)
         Array[json.Value] as arr => {
+            let node = pointer_identity(arr)
+            if cycle_contains_fixed(stack, stack_len, node) {
+                write_nil(output)
+                return
+            }
+            if stack_len < stack.length : stack.set(stack_len, node) _
             write_array_header(output, arr.length)
             each arr as item {
-                write_json_value(item, output, depth + 1)
+                write_json_value(item, output, depth + 1, stack, stack_len + 1)
             }
         }
         Map[json.Value] as obj => {
+            let node = pointer_identity(obj)
+            if cycle_contains_fixed(stack, stack_len, node) {
+                write_nil(output)
+                return
+            }
+            if stack_len < stack.length : stack.set(stack_len, node) _
             write_map_header(output, obj.length)
             each obj as item, key {
                 write_str(output, key)
-                write_json_value(item, output, depth + 1)
+                write_json_value(item, output, depth + 1, stack, stack_len + 1)
             }
         }
     }
 }
 
+fn try_write_json_value(val: json.Value, output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding json.Value", 0)
+    }
+    match val {
+        null => write_nil(output)
+        bool as b => write_bool(output, b)
+        int as n => write_int(output, n.to(i64))
+        float as f => write_f64(output, f.to(f64))
+        String as s => try_write_str(output, s) !>
+        Array[json.Value] as arr => {
+            let node = pointer_identity(arr)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding json.Value array", 0)
+            }
+            try_write_array_header(output, arr.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each arr as item {
+                try_write_json_value(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+        Map[json.Value] as obj => {
+            let node = pointer_identity(obj)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding json.Value map", 0)
+            }
+            try_write_map_header(output, obj.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each obj as item, key {
+                try_write_str(output, key) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                try_write_json_value(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+    }
+}
+
+fn slice_write_json_value(val: json.Value, out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    if depth >= max_depth {
+        throw .depth_limit("Maximum container nesting depth exceeded while encoding json.Value", pos[0])
+    }
+    match val {
+        null => slice_write_nil(out, pos) !>
+        bool as b => slice_write_bool(out, pos, b) !>
+        int as n => slice_write_int(out, pos, n.to(i64)) !>
+        float as f => slice_write_f64(out, pos, f.to(f64)) !>
+        String as s => slice_write_str(out, pos, s) !>
+        Array[json.Value] as arr => {
+            let node = pointer_identity(arr)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding json.Value array", pos[0])
+            }
+            slice_write_array_header(out, pos, arr.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each arr as item {
+                slice_write_json_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+        Map[json.Value] as obj => {
+            let node = pointer_identity(obj)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while encoding json.Value map", pos[0])
+            }
+            slice_write_map_header(out, pos, obj.length) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            each obj as item, key {
+                slice_write_str(out, pos, key) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                slice_write_json_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+            }
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+    }
+}
+
 fn value_to_json(val: Value) json.Value {
+    let stack: [uint x MAX_DEPTH] = { 0... }
+    let s: local mut &[uint] = &stack
+    return value_to_json_safe(val, 0, s, 0)
+}
+
+fn value_to_json_safe(val: Value, depth: uint, stack: local mut &[uint], stack_len: uint) json.Value {
     match val.kind {
         Kind.nil => return null
         Kind.bool => return val.bool
@@ -190,15 +863,25 @@ fn value_to_json(val: Value) json.Value {
         Kind.bin => return val.bin
         Kind.ext => return val.ext.data
         Kind.array => {
+            if depth >= MAX_DEPTH : return null
+            let items = val.array
+            let node = pointer_identity(items)
+            if cycle_contains_fixed(stack, stack_len, node) : return null
+            if stack_len < stack.length : stack.set(stack_len, node) _
             let out = Array[json.Value]{}
-            each val.array as item : out.append(value_to_json(item))
+            each items as item : out.append(value_to_json_safe(item, depth + 1, stack, stack_len + 1))
             return out
         }
         Kind.map => {
+            if depth >= MAX_DEPTH : return null
+            let items = val.entries
+            let node = pointer_identity(items)
+            if cycle_contains_fixed(stack, stack_len, node) : return null
+            if stack_len < stack.length : stack.set(stack_len, node) _
             let out = Map[json.Value]{}
-            each val.entries as entry {
+            each items as entry {
                 if entry.key.is_str {
-                    out.set(entry.key.str, value_to_json(entry.value))
+                    out.set(entry.key.str, value_to_json_safe(entry.value, depth + 1, stack, stack_len + 1))
                 }
             }
             return out
@@ -206,12 +889,273 @@ fn value_to_json(val: Value) json.Value {
     }
 }
 
+// ============================================================================
+// Direct wire-to-type decoding (decode_to / decode_to_with / Decoder.decode_to)
+// ============================================================================
+
+fn decode_typed_wire[T](data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) T !Error {
+    #if T.$is_nullable
+    let peek_p = pos[0]
+    if peek_p >= data.length {
+        throw .truncated("Unexpected end of input", peek_p)
+    }
+    let peek_tag = data.get(peek_p) ! throw .truncated("Unexpected end of input", peek_p)
+    if peek_tag == 0xc0 {
+        count_element(elements, opts, peek_p) !>
+        pos[0] = peek_p + 1
+        return null
+    }
+    #end
+
+    #if T.$nonnull.$is_type_of(Value)
+    return decode_next_opts(data, pos, depth, elements, opts) !>
+    #elif T.$nonnull.$is_type_of(Array[Value])
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    if depth >= clamp_depth(opts.max_depth) {
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
+    }
+    let count = read_array_header_raw(data, pos) !>
+    let init_cap = count < MAX_PREALLOC ? count : MAX_PREALLOC
+    let items = Array[Value].new(init_cap)
+    let i: uint = 0
+    while i < count {
+        items.append(decode_next_opts(data, pos, depth + 1, elements, opts) !>)
+        i++
+    }
+    return items
+    #elif T.$nonnull.$is_type_of(Map[Value])
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    if depth >= clamp_depth(opts.max_depth) {
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
+    }
+    let count = read_map_header_raw(data, pos) !>
+    let out = Map[Value]{}
+    let i: uint = 0
+    while i < count {
+        let key_off = pos[0]
+        let key = decode_next_opts(data, pos, depth + 1, elements, opts) !>
+        let val = decode_next_opts(data, pos, depth + 1, elements, opts) !>
+        if key.is_str {
+            let k = key.str
+            if opts.reject_duplicate_keys && out.has(k) {
+                throw .invalid_format("Duplicate map key '" + k + "'", key_off)
+            }
+            out.set(k, val)
+        }
+        i++
+    }
+    return out
+    #elif T.$nonnull.$is_type_of(String)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let r = read_str_range_raw(data, pos, opts) !>
+    return data.view(r.start, r.len).to_string()
+    #elif T.$nonnull.$is_type_of(Binary)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let r = read_bin_range_raw(data, pos, opts) !>
+    return Binary.from_string(data.view(r.start, r.len).to_string())
+    #elif T.$nonnull.$is_type_of(ByteBuffer)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let r = read_bin_range_raw(data, pos, opts) !>
+    let buf = ByteBuffer.new(r.len)
+    if r.len > 0 : buf.write(data.view(r.start, r.len))
+    return buf
+    #elif T.$nonnull.$is_type_of(Ext)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let r = read_ext_range_raw(data, pos, opts) !>
+    return Ext { type: r.type, data: data.view(r.start, r.len).to_string() }
+    #elif T.$nonnull.$is_type_of(Timestamp)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    return read_timestamp_raw(data, pos) !>
+    #elif T.$nonnull.$is_type_of(time.DateTime)
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let ts = read_timestamp_raw(data, pos) !>
+    return ts.to_datetime() !>
+    #elif T.$nonnull.$is_type_of(json.Value)
+    let val = decode_next_opts(data, pos, depth, elements, opts) !>
+    return value_to_json(val)
+    #elif T.$nonnull.$is_enum
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    #if T.$nonnull.$is_integer
+    #if T.$nonnull.$is_signed
+    let number = read_int_raw(data, pos) !>
+    each T.$nonnull.items() as item {
+        if item.to(i64) == number : return item
+    }
+    throw .type_mismatch("Integer does not match any enum variant")
+    #else
+    let number = read_uint_raw(data, pos) !>
+    each T.$nonnull.items() as item {
+        if item.to(u64) == number : return item
+    }
+    throw .type_mismatch("Unsigned integer does not match any enum variant")
+    #end
+    #else
+    let r = read_str_range_raw(data, pos, opts) !>
+    let slice = data.view(r.start, r.len)
+    each T.$nonnull.items() as item {
+        if slice.equals(item.to(String)) : return item
+    }
+    throw .type_mismatch("String does not match any enum variant")
+    #end
+    #elif T.$nonnull.$is_integer
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    #if T.$nonnull.$is_signed
+    let number = read_int_raw(data, pos) !>
+    if !signed_fits[T.$nonnull](number) {
+        throw .type_mismatch("Integer out of range for target signed type")
+    }
+    return number.to(T.$nonnull)
+    #else
+    let number = read_uint_raw(data, pos) !>
+    if !unsigned_fits[T.$nonnull](number) {
+        throw .type_mismatch("Integer out of range for target unsigned type")
+    }
+    return number.to(T.$nonnull)
+    #end
+    #elif T.$nonnull.$is_float
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    #if size_of(T.$nonnull) == 4
+    return read_f32_raw(data, pos) !>
+    #else
+    return read_f64_raw(data, pos) !>
+    #end
+    #elif T.$nonnull.$is_bool
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    return read_bool_raw(data, pos) !>
+    #elif T.$nonnull.$has_method(from_msgpack)
+    let val = decode_next_opts(data, pos, depth, elements, opts) !>
+    return T.$nonnull.from_msgpack(val) !>
+    #elif T.$nonnull.$has_method(from_msgpack_wire_auto)
+    return T.$nonnull.from_msgpack_wire_auto(data, pos, depth, elements, opts) !>
+    #elif T.$nonnull.$has_method(from_msgpack_auto)
+    let val = decode_next_opts(data, pos, depth, elements, opts) !>
+    return T.$nonnull.from_msgpack_auto[Value](val) !>
+    #elif !T.$nonnull.$is_structural
+    #print T
+    #error "Cannot decode MessagePack directly into this type"
+    #elif T.$nonnull.$property_count > 64
+    let val = decode_next_opts(data, pos, depth, elements, opts) !>
+    return val.to_type_with[T](opts) !>
+    #else
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    if depth >= clamp_depth(opts.max_depth) {
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
+    }
+    let count = read_map_header_raw(data, pos) !>
+    let result = T.$nonnull.$zero_value
+    let seen: u64 = 0
+    let seen_unknown: ?HashSet[String] = null
+    let i: uint = 0
+    while i < count {
+        let key_start = pos[0]
+        if key_start >= data.length {
+            throw .truncated("Unexpected end of input while decoding map key", key_start)
+        }
+        let key_tag = data.get(key_start) ! throw .truncated("Unexpected end of input while decoding map key", key_start)
+        if !is_str_tag(key_tag) {
+            if opts.reject_unknown_fields {
+                throw .type_mismatch("Unknown non-string field in map")
+            }
+            skip_value_opts(data, pos, depth + 1, elements, opts) !>
+            skip_value_opts(data, pos, depth + 1, elements, opts) !>
+            i++
+            continue
+        }
+        count_element(elements, opts, key_start) !>
+        let kr = read_str_range_raw(data, pos, opts) !>
+        let key_view = data.view(kr.start, kr.len)
+        let matched = false
+        #loop object result as prop
+        #if prop.$tag("msgpack") != "-"
+        if !matched && key_view.equals(prop.$tag("msgpack", prop.name)) {
+            let bit: u64 = 1.to(u64) << prop.$index.to(u64)
+            if opts.reject_duplicate_keys && (seen & bit) != 0 {
+                throw .invalid_format("Duplicate map key '" + prop.$tag("msgpack", prop.name) + "'", key_start)
+            }
+            #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            let vp = pos[0]
+            if vp < data.length && (data.get(vp) !? 0xff) == 0xc0 {
+                count_element(elements, opts, vp) !>
+                pos[0] = vp + 1
+                prop = prop.$default_value
+            } else {
+                prop = decode_typed_wire[prop](data, pos, depth + 1, elements, opts) !>
+            }
+            #else
+            prop = decode_typed_wire[prop](data, pos, depth + 1, elements, opts) !>
+            #end
+            seen |= bit
+            matched = true
+        }
+        #end
+        #end
+        if !matched {
+            if opts.reject_unknown_fields {
+                throw .type_mismatch("Unknown field '" + key_view.to_string() + "'")
+            }
+            if opts.reject_duplicate_keys {
+                let unk = key_view.to_string()
+                let set = seen_unknown
+                if !isset(set) {
+                    let fresh = HashSet[String]{}
+                    seen_unknown = fresh
+                    set = fresh
+                }
+                if set.has(unk) {
+                    throw .invalid_format("Duplicate map key '" + unk + "'", key_start)
+                }
+                set.add(unk)
+            }
+            skip_value_opts(data, pos, depth + 1, elements, opts) !>
+        }
+        i++
+    }
+
+    #loop object result as prop
+    #if prop.$tag("msgpack") == "-"
+    #if prop.$has_default_value
+    prop = prop.$default_value
+    #else
+    #error "Skipped MessagePack property has no default value"
+    #end
+    #else
+    if (seen & (1.to(u64) << prop.$index.to(u64))) == 0 {
+        #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+        prop = prop.$default_value
+        #else
+        throw .missing_field("Missing required field '" + prop.$tag("msgpack", prop.name) + "'")
+        #end
+    }
+    #end
+    #end
+
+    return result
+    #end
+}
+
+// ============================================================================
+// Value.to_type[T] & Value.to_type_with[T]
+// ============================================================================
+
 extend Value {
     /// Converts this MessagePack `Value` into a strongly typed Valk value `T`.
     ///
-    /// Supports primitives, strings, `Binary`, `Ext`, `Timestamp`, `time.DateTime`,
-    /// `json.Value`, nullable types, enums, containers (`Array`, `HashMap`, `FlatMap`,
-    /// `HashSet`, `Deque`), structs, and classes.
+    /// Supports primitives, strings, `Binary`, `ByteBuffer`, `Ext`, `Timestamp`, `time.DateTime`,
+    /// `json.Value`, nullable types, enums (signed/unsigned integer and String-backed),
+    /// containers (`Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`), structs, and classes.
     ///
     /// Field tags on classes and structs control mapping:
     /// - `$tag(msgpack: "name")` / `` `msgpack: "name"` `` renames the map key.
@@ -220,6 +1164,12 @@ extend Value {
     ///
     /// Types implementing `static fn from_msgpack(value: Value) SELF !Error` use that hook.
     + fn to_type[T]() T !Error {
+        return this.to_type_with[T](DecodeOptions {}) !>
+    }
+
+    /// Converts this MessagePack `Value` into `T` honoring `options` (such as
+    /// `reject_unknown_fields` and `reject_duplicate_keys`).
+    + fn to_type_with[T](options: DecodeOptions) T !Error {
         #if T.$is_nullable
         if this.is_nil : return null
         #end
@@ -229,11 +1179,28 @@ extend Value {
         #elif T.$nonnull.$is_type_of(Array[Value])
         return this.array_value() !>
         #elif T.$nonnull.$is_type_of(Map[Value])
+        if options.reject_duplicate_keys {
+            let items = this.entries_value() !>
+            let out = Map[Value]{}
+            each items as entry {
+                if entry.key.is_str {
+                    let k = entry.key.str
+                    if out.has(k) : throw .invalid_format("Duplicate map key '" + k + "'", 0)
+                    out.set(k, entry.value)
+                }
+            }
+            return out
+        }
         return this.map_value() !>
         #elif T.$nonnull.$is_type_of(String)
         return this.str_value() !>
         #elif T.$nonnull.$is_type_of(Binary)
         return Binary.from_string(this.bin_value() !>)
+        #elif T.$nonnull.$is_type_of(ByteBuffer)
+        let raw = this.bin_value() !>
+        let buf = ByteBuffer.new(raw.bytes)
+        if raw.bytes > 0 : buf.write(raw)
+        return buf
         #elif T.$nonnull.$is_type_of(Ext)
         return this.ext_value() !>
         #elif T.$nonnull.$is_type_of(Timestamp)
@@ -243,43 +1210,82 @@ extend Value {
         return ts.to_datetime() !>
         #elif T.$nonnull.$is_type_of(json.Value)
         return value_to_json(this)
-        #elif T.$nonnull.$is_enum && T.$is_integer
+        #elif T.$nonnull.$is_enum
+        #if T.$nonnull.$is_integer
+        #if T.$nonnull.$is_signed
         let number = this.int_value() !>
         each T.$nonnull.items() as item {
             if item.to(i64) == number : return item
         }
         throw .type_mismatch("Integer does not match any enum variant")
-        #elif T.$is_integer
-        #if T.$is_signed
-        let number = this.int_value() !>
-        if !signed_fits[T](number) {
-            throw .type_mismatch("Integer out of range for target signed type")
-        }
-        return number.to(T)
         #else
         let number = this.uint_value() !>
-        if !unsigned_fits[T](number) {
+        each T.$nonnull.items() as item {
+            if item.to(u64) == number : return item
+        }
+        throw .type_mismatch("Unsigned integer does not match any enum variant")
+        #end
+        #else
+        let text = this.str_value() !>
+        each T.$nonnull.items() as item {
+            if item.to(String) == text : return item
+        }
+        throw .type_mismatch("String does not match any enum variant")
+        #end
+        #elif T.$nonnull.$is_integer
+        #if T.$nonnull.$is_signed
+        let number = this.int_value() !>
+        if !signed_fits[T.$nonnull](number) {
+            throw .type_mismatch("Integer out of range for target signed type")
+        }
+        return number.to(T.$nonnull)
+        #else
+        let number = this.uint_value() !>
+        if !unsigned_fits[T.$nonnull](number) {
             throw .type_mismatch("Integer out of range for target unsigned type")
         }
-        return number.to(T)
+        return number.to(T.$nonnull)
         #end
-        #elif T.$is_float
-        #if size_of(T) == 4
+        #elif T.$nonnull.$is_float
+        #if size_of(T.$nonnull) == 4
         return this.float32_value() !>
         #else
         return this.float_value() !>
         #end
-        #elif T.$is_bool
+        #elif T.$nonnull.$is_bool
         return this.bool_value() !>
-        #elif T.$has_method(from_msgpack)
-        return T.from_msgpack(this) !>
-        #elif T.$has_method(from_msgpack_auto)
-        return T.from_msgpack_auto[Value](this) !>
-        #elif !T.$is_structural
+        #elif T.$nonnull.$has_method(from_msgpack)
+        return T.$nonnull.from_msgpack(this) !>
+        #elif T.$nonnull.$has_method(from_msgpack_auto_with)
+        return T.$nonnull.from_msgpack_auto_with[Value](this, options) !>
+        #elif T.$nonnull.$has_method(from_msgpack_auto)
+        return T.$nonnull.from_msgpack_auto[Value](this) !>
+        #elif !T.$nonnull.$is_structural
         #print T
         #error "Cannot convert a MessagePack value to this type"
         #else
-        let source = this.map_value() !>
+        let entries = this.entries_value() !>
+        let source = Map[Value]{}
+        each entries as entry {
+            if entry.key.is_str {
+                let k = entry.key.str
+                if options.reject_duplicate_keys && source.has(k) {
+                    throw .invalid_format("Duplicate map key '" + k + "'", 0)
+                }
+                if options.reject_unknown_fields {
+                    let known = false
+                    #loop properties T as prop
+                    #if prop.$tag("msgpack") != "-"
+                    if !known && k == prop.$tag("msgpack", prop.name) : known = true
+                    #end
+                    #end
+                    if !known : throw .type_mismatch("Unknown field '" + k + "'")
+                }
+                source.set(k, entry.value)
+            } else if options.reject_unknown_fields {
+                throw .type_mismatch("Unknown non-string field in map")
+            }
+        }
         let result = T.$nonnull {
             #loop properties T as prop
             prop: <{
@@ -292,11 +1298,11 @@ extend Value {
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
                 let field = source.get(prop.$tag("msgpack", prop.name)) ! return prop.$default_value
                 if field.is_nil : return prop.$default_value
-                return field.to_type[prop]() !>
+                return field.to_type_with[prop](options) !>
                 #else
                 let key = prop.$tag("msgpack", prop.name)
                 let field = source.get(key) ! throw .missing_field("Missing required field '" + key + "'")
-                return field.to_type[prop]() !>
+                return field.to_type_with[prop](options) !>
                 #end
             }
             #end
@@ -320,36 +1326,116 @@ fn unsigned_fits[T](value: u64) bool {
     return true
 }
 
+// ============================================================================
+// Standard collection extensions
+// ============================================================================
+
 extend Array[MP_ARRAY_ITEM] {
     -+ fn is_msgpack_empty() bool {
         return this.length == 0
     }
 
-    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    -+ fn to_msgpack_value_auto(depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+        if depth >= MAX_DEPTH : return Value.nil()
+        let node = pointer_identity(this)
+        if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+        if stack_len < stack.length : stack.set(stack_len, node) _
+        let init_cap = this.length < MAX_PREALLOC ? this.length : MAX_PREALLOC
+        let items = Array[Value].new(init_cap)
+        each this into item {
+            items.append(to_value_typed(item, depth + 1, stack, stack_len + 1))
+        }
+        return Value.from_array(items)
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
         if depth >= MAX_DEPTH {
             write_nil(output)
             return
         }
         let node = pointer_identity(this)
-        if stack.contains(node) {
+        if cycle_contains_fixed(stack, stack_len, node) {
             write_nil(output)
             return
         }
-        stack.append(node)
+        if stack_len < stack.length : stack.set(stack_len, node) _
         write_array_header(output, this.length)
         each this into item {
-            write_typed(item, output, depth + 1, stack)
+            write_typed(item, output, depth + 1, stack, stack_len + 1)
         }
-        stack.pop_last() _
+    }
+
+    -+ fn try_write_msgpack_auto(output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding array", 0)
+        }
+        try_write_array_header(output, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this into item {
+            try_write_typed(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ fn write_msgpack_in_auto(out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding array", pos[0])
+        }
+        slice_write_array_header(out, pos, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this into item {
+            write_typed_in(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ static fn from_msgpack_wire_auto(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) SELF !Error {
+        let start = pos[0]
+        count_element(elements, opts, start) !>
+        if depth >= clamp_depth(opts.max_depth) {
+            throw .depth_limit("Maximum container nesting depth exceeded", start)
+        }
+        let count = read_array_header_raw(data, pos) !>
+        let init_cap = count < MAX_PREALLOC ? count : MAX_PREALLOC
+        let result = SELF.new(init_cap)
+        let i: uint = 0
+        while i < count {
+            result.append(decode_typed_wire[MP_ARRAY_ITEM](data, pos, depth + 1, elements, opts) !>)
+            i++
+        }
+        return result
+    }
+
+    -+ static fn from_msgpack_auto_with[X](value: X, options: DecodeOptions) SELF !Error {
+        let items = value.array_value() !>
+        let init_cap = items.length < MAX_PREALLOC ? items.length : MAX_PREALLOC
+        let result = SELF.new(init_cap)
+        each items as item {
+            result.append(item.to_type_with[MP_ARRAY_ITEM](options) !>)
+        }
+        return result
     }
 
     + static fn from_msgpack_auto[X](value: X) SELF !Error {
-        let items = value.array_value() !>
-        let result = SELF.new(items.length)
-        each items as item {
-            result.append(item.to_type[MP_ARRAY_ITEM]() !>)
-        }
-        return result
+        return SELF.from_msgpack_auto_with[X](value, DecodeOptions {}) !>
     }
 }
 
@@ -358,34 +1444,128 @@ extend HashMap[MP_MAP_KEY, MP_MAP_VALUE] {
         return this.length == 0
     }
 
-    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    -+ fn to_msgpack_value_auto(depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+        if depth >= MAX_DEPTH : return Value.nil()
+        let node = pointer_identity(this)
+        if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+        if stack_len < stack.length : stack.set(stack_len, node) _
+        let init_cap = this.length < MAX_PREALLOC ? this.length : MAX_PREALLOC
+        let entries = Array[MapEntry].new(init_cap)
+        each this as item, key {
+            entries.append(MapEntry {
+                key: to_value_typed(key, depth + 1, stack, stack_len + 1)
+                value: to_value_typed(item, depth + 1, stack, stack_len + 1)
+            })
+        }
+        return Value.from_entries(entries)
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
         if depth >= MAX_DEPTH {
             write_nil(output)
             return
         }
         let node = pointer_identity(this)
-        if stack.contains(node) {
+        if cycle_contains_fixed(stack, stack_len, node) {
             write_nil(output)
             return
         }
-        stack.append(node)
+        if stack_len < stack.length : stack.set(stack_len, node) _
         write_map_header(output, this.length)
         each this as item, key {
-            write_typed(key, output, depth + 1, stack)
-            write_typed(item, output, depth + 1, stack)
+            write_typed(key, output, depth + 1, stack, stack_len + 1)
+            write_typed(item, output, depth + 1, stack, stack_len + 1)
         }
-        stack.pop_last() _
     }
 
-    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+    -+ fn try_write_msgpack_auto(output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding map", 0)
+        }
+        try_write_map_header(output, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item, key {
+            try_write_typed(key, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            try_write_typed(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ fn write_msgpack_in_auto(out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding map", pos[0])
+        }
+        slice_write_map_header(out, pos, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item, key {
+            write_typed_in(key, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            write_typed_in(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ static fn from_msgpack_wire_auto(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) SELF !Error {
+        let start = pos[0]
+        count_element(elements, opts, start) !>
+        if depth >= clamp_depth(opts.max_depth) {
+            throw .depth_limit("Maximum container nesting depth exceeded", start)
+        }
+        let count = read_map_header_raw(data, pos) !>
+        let result = SELF.new()
+        let i: uint = 0
+        while i < count {
+            let key_off = pos[0]
+            let k = decode_typed_wire[MP_MAP_KEY](data, pos, depth + 1, elements, opts) !>
+            if opts.reject_duplicate_keys && result.has(k) {
+                throw .invalid_format("Duplicate map key", key_off)
+            }
+            let v = decode_typed_wire[MP_MAP_VALUE](data, pos, depth + 1, elements, opts) !>
+            result.set(k, v)
+            i++
+        }
+        return result
+    }
+
+    -+ static fn from_msgpack_auto_with[X](value: X, options: DecodeOptions) SELF !Error {
         let entries = value.entries_value() !>
         let result = SELF.new()
         each entries as entry {
-            let k = entry.key.to_type[MP_MAP_KEY]() !>
-            let v = entry.value.to_type[MP_MAP_VALUE]() !>
+            let k = entry.key.to_type_with[MP_MAP_KEY](options) !>
+            if options.reject_duplicate_keys && result.has(k) {
+                throw .invalid_format("Duplicate map key", 0)
+            }
+            let v = entry.value.to_type_with[MP_MAP_VALUE](options) !>
             result.set(k, v)
         }
         return result
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        return SELF.from_msgpack_auto_with[X](value, DecodeOptions {}) !>
     }
 }
 
@@ -394,34 +1574,128 @@ extend FlatMap[MP_FLAT_KEY, MP_FLAT_VALUE] {
         return this.length == 0
     }
 
-    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    -+ fn to_msgpack_value_auto(depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+        if depth >= MAX_DEPTH : return Value.nil()
+        let node = pointer_identity(this)
+        if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+        if stack_len < stack.length : stack.set(stack_len, node) _
+        let init_cap = this.length < MAX_PREALLOC ? this.length : MAX_PREALLOC
+        let entries = Array[MapEntry].new(init_cap)
+        each this as item, key {
+            entries.append(MapEntry {
+                key: to_value_typed(key, depth + 1, stack, stack_len + 1)
+                value: to_value_typed(item, depth + 1, stack, stack_len + 1)
+            })
+        }
+        return Value.from_entries(entries)
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
         if depth >= MAX_DEPTH {
             write_nil(output)
             return
         }
         let node = pointer_identity(this)
-        if stack.contains(node) {
+        if cycle_contains_fixed(stack, stack_len, node) {
             write_nil(output)
             return
         }
-        stack.append(node)
+        if stack_len < stack.length : stack.set(stack_len, node) _
         write_map_header(output, this.length)
         each this as item, key {
-            write_typed(key, output, depth + 1, stack)
-            write_typed(item, output, depth + 1, stack)
+            write_typed(key, output, depth + 1, stack, stack_len + 1)
+            write_typed(item, output, depth + 1, stack, stack_len + 1)
         }
-        stack.pop_last() _
     }
 
-    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+    -+ fn try_write_msgpack_auto(output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding map", 0)
+        }
+        try_write_map_header(output, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item, key {
+            try_write_typed(key, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            try_write_typed(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ fn write_msgpack_in_auto(out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding map", pos[0])
+        }
+        slice_write_map_header(out, pos, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item, key {
+            write_typed_in(key, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+            write_typed_in(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ static fn from_msgpack_wire_auto(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) SELF !Error {
+        let start = pos[0]
+        count_element(elements, opts, start) !>
+        if depth >= clamp_depth(opts.max_depth) {
+            throw .depth_limit("Maximum container nesting depth exceeded", start)
+        }
+        let count = read_map_header_raw(data, pos) !>
+        let result = SELF.new()
+        let i: uint = 0
+        while i < count {
+            let key_off = pos[0]
+            let k = decode_typed_wire[MP_FLAT_KEY](data, pos, depth + 1, elements, opts) !>
+            if opts.reject_duplicate_keys && result.has(k) {
+                throw .invalid_format("Duplicate map key", key_off)
+            }
+            let v = decode_typed_wire[MP_FLAT_VALUE](data, pos, depth + 1, elements, opts) !>
+            result.set(k, v)
+            i++
+        }
+        return result
+    }
+
+    -+ static fn from_msgpack_auto_with[X](value: X, options: DecodeOptions) SELF !Error {
         let entries = value.entries_value() !>
         let result = SELF.new()
         each entries as entry {
-            let k = entry.key.to_type[MP_FLAT_KEY]() !>
-            let v = entry.value.to_type[MP_FLAT_VALUE]() !>
+            let k = entry.key.to_type_with[MP_FLAT_KEY](options) !>
+            if options.reject_duplicate_keys && result.has(k) {
+                throw .invalid_format("Duplicate map key", 0)
+            }
+            let v = entry.value.to_type_with[MP_FLAT_VALUE](options) !>
             result.set(k, v)
         }
         return result
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        return SELF.from_msgpack_auto_with[X](value, DecodeOptions {}) !>
     }
 }
 
@@ -430,31 +1704,105 @@ extend HashSet[MP_SET_ITEM] {
         return this.length == 0
     }
 
-    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    -+ fn to_msgpack_value_auto(depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+        if depth >= MAX_DEPTH : return Value.nil()
+        let node = pointer_identity(this)
+        if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+        if stack_len < stack.length : stack.set(stack_len, node) _
+        let init_cap = this.length < MAX_PREALLOC ? this.length : MAX_PREALLOC
+        let items = Array[Value].new(init_cap)
+        each this as item {
+            items.append(to_value_typed(item, depth + 1, stack, stack_len + 1))
+        }
+        return Value.from_array(items)
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
         if depth >= MAX_DEPTH {
             write_nil(output)
             return
         }
         let node = pointer_identity(this)
-        if stack.contains(node) {
+        if cycle_contains_fixed(stack, stack_len, node) {
             write_nil(output)
             return
         }
-        stack.append(node)
+        if stack_len < stack.length : stack.set(stack_len, node) _
         write_array_header(output, this.length)
         each this as item {
-            write_typed(item, output, depth + 1, stack)
+            write_typed(item, output, depth + 1, stack, stack_len + 1)
         }
-        stack.pop_last() _
     }
 
-    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+    -+ fn try_write_msgpack_auto(output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding set", 0)
+        }
+        try_write_array_header(output, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item {
+            try_write_typed(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ fn write_msgpack_in_auto(out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding set", pos[0])
+        }
+        slice_write_array_header(out, pos, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item {
+            write_typed_in(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ static fn from_msgpack_wire_auto(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) SELF !Error {
+        let start = pos[0]
+        count_element(elements, opts, start) !>
+        if depth >= clamp_depth(opts.max_depth) {
+            throw .depth_limit("Maximum container nesting depth exceeded", start)
+        }
+        let count = read_array_header_raw(data, pos) !>
+        let result = SELF.new()
+        let i: uint = 0
+        while i < count {
+            result.add(decode_typed_wire[MP_SET_ITEM](data, pos, depth + 1, elements, opts) !>)
+            i++
+        }
+        return result
+    }
+
+    -+ static fn from_msgpack_auto_with[X](value: X, options: DecodeOptions) SELF !Error {
         let items = value.array_value() !>
         let result = SELF.new()
         each items as item {
-            result.add(item.to_type[MP_SET_ITEM]() !>)
+            result.add(item.to_type_with[MP_SET_ITEM](options) !>)
         }
         return result
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        return SELF.from_msgpack_auto_with[X](value, DecodeOptions {}) !>
     }
 }
 
@@ -463,30 +1811,104 @@ extend Deque[MP_DEQUE_ITEM] {
         return this.length == 0
     }
 
-    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: Array[uint]) {
+    -+ fn to_msgpack_value_auto(depth: uint, stack: local mut &[uint], stack_len: uint) Value {
+        if depth >= MAX_DEPTH : return Value.nil()
+        let node = pointer_identity(this)
+        if cycle_contains_fixed(stack, stack_len, node) : return Value.nil()
+        if stack_len < stack.length : stack.set(stack_len, node) _
+        let init_cap = this.length < MAX_PREALLOC ? this.length : MAX_PREALLOC
+        let items = Array[Value].new(init_cap)
+        each this as item {
+            items.append(to_value_typed(item, depth + 1, stack, stack_len + 1))
+        }
+        return Value.from_array(items)
+    }
+
+    -+ fn write_msgpack_auto(output: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
         if depth >= MAX_DEPTH {
             write_nil(output)
             return
         }
         let node = pointer_identity(this)
-        if stack.contains(node) {
+        if cycle_contains_fixed(stack, stack_len, node) {
             write_nil(output)
             return
         }
-        stack.append(node)
+        if stack_len < stack.length : stack.set(stack_len, node) _
         write_array_header(output, this.length)
         each this as item {
-            write_typed(item, output, depth + 1, stack)
+            write_typed(item, output, depth + 1, stack, stack_len + 1)
         }
-        stack.pop_last() _
     }
 
-    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+    -+ fn try_write_msgpack_auto(output: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", 0)
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding deque", 0)
+        }
+        try_write_array_header(output, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item {
+            try_write_typed(item, output, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ fn write_msgpack_in_auto(out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+        if depth >= max_depth {
+            throw .depth_limit("Maximum container nesting depth exceeded while encoding", pos[0])
+        }
+        let node = pointer_identity(this)
+        if !cycle_push_checked(stack, overflow, stack_len, node) {
+            throw .depth_limit("Cyclic reference detected while encoding deque", pos[0])
+        }
+        slice_write_array_header(out, pos, this.length) ! {
+            cycle_pop_checked(stack, overflow, stack_len)
+            throw E
+        }
+        each this as item {
+            write_typed_in(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                cycle_pop_checked(stack, overflow, stack_len)
+                throw E
+            }
+        }
+        cycle_pop_checked(stack, overflow, stack_len)
+    }
+
+    -+ static fn from_msgpack_wire_auto(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions) SELF !Error {
+        let start = pos[0]
+        count_element(elements, opts, start) !>
+        if depth >= clamp_depth(opts.max_depth) {
+            throw .depth_limit("Maximum container nesting depth exceeded", start)
+        }
+        let count = read_array_header_raw(data, pos) !>
+        let result = SELF.new()
+        let i: uint = 0
+        while i < count {
+            result.push_back(decode_typed_wire[MP_DEQUE_ITEM](data, pos, depth + 1, elements, opts) !>)
+            i++
+        }
+        return result
+    }
+
+    -+ static fn from_msgpack_auto_with[X](value: X, options: DecodeOptions) SELF !Error {
         let items = value.array_value() !>
         let result = SELF.new()
         each items as item {
-            result.push_back(item.to_type[MP_DEQUE_ITEM]() !>)
+            result.push_back(item.to_type_with[MP_DEQUE_ITEM](options) !>)
         }
         return result
+    }
+
+    + static fn from_msgpack_auto[X](value: X) SELF !Error {
+        return SELF.from_msgpack_auto_with[X](value, DecodeOptions {}) !>
     }
 }
