@@ -95,7 +95,7 @@ fn to_value_typed[T](data: T, depth: uint, stack: local mut &[uint], stack_len: 
     #elif T.$has_method(write_msgpack)
     let buf = ByteBuffer.new(64)
     data.write_msgpack(buf)
-    return decode(buf) !? Value.nil()
+    return decode(buf) ! Value.nil()
     #elif T.$has_method(to_msgpack_value_auto)
     return data.to_msgpack_value_auto(depth, stack, stack_len)
     #elif T.$has_method(to_json_string)
@@ -1087,7 +1087,7 @@ fn decode_typed_wire[T](data: local &[u8], pos: local mut &uint, depth: uint, el
             }
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
             let vp = pos[0]
-            if vp < data.length && (data.get(vp) !? 0xff) == 0xc0 {
+            if vp < data.length && (data.get(vp) ! 0xff) == 0xc0 {
                 count_element(elements, opts, vp) !>
                 pos[0] = vp + 1
                 prop = prop.$default_value
@@ -1288,21 +1288,21 @@ extend Value {
         }
         let result = T.$nonnull {
             #loop properties T as prop
-            prop: <{
+            prop: {
                 #if prop.$tag("msgpack") == "-"
                 #if prop.$has_default_value
-                return prop.$default_value
+                <- prop.$default_value
                 #else
                 #error "Skipped MessagePack property has no default value"
                 #end
                 #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-                let field = source.get(prop.$tag("msgpack", prop.name)) ! return prop.$default_value
-                if field.is_nil : return prop.$default_value
-                return field.to_type_with[prop](options) !>
+                let field = source.get(prop.$tag("msgpack", prop.name)) ! <- prop.$default_value
+                if field.is_nil : <- prop.$default_value
+                <- field.to_type_with[prop](options) !>
                 #else
                 let key = prop.$tag("msgpack", prop.name)
                 let field = source.get(key) ! throw .missing_field("Missing required field '" + key + "'")
-                return field.to_type_with[prop](options) !>
+                <- field.to_type_with[prop](options) !>
                 #end
             }
             #end

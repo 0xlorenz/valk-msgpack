@@ -266,10 +266,10 @@ test "Field tags: rename ($tag and backtick), skip (-), and omitempty" {
     assert(back_full.ratio == 0.75)
     assert(back_full.active)
     assert(back_full.tags.length == 2 && back_full.tags[1] == "msgpack")
-    assert((back_full.meta.get("rank") !? 0) == 1)
+    assert((back_full.meta.get("rank") ! 0) == 1)
     assert(back_full.labels.has("core"))
     assert(back_full.queue.length == 2)
-    assert((back_full.extra.get("k") !? 0) == 5)
+    assert((back_full.extra.get("k") ! 0) == 5)
     assert(to_hex(back_full.payload.data) == "cafebabe")
     assert(back_full.dyn.int == 7)
 }
@@ -362,9 +362,9 @@ test "Non-string HashMap keys and json.Value interoperability" {
 
     let decoded = msgpack.decode_to[HashMap[int, String]](encoded) ! panic(E.message)
     assert(decoded.length == 3)
-    assert((decoded.get(1) !? "") == "one")
-    assert((decoded.get(-2) !? "") == "minus two")
-    assert((decoded.get(300) !? "") == "three hundred")
+    assert((decoded.get(1) ! "") == "one")
+    assert((decoded.get(-2) ! "") == "minus two")
+    assert((decoded.get(300) ! "") == "three hundred")
 
     // json.Value round-trip
     let jv = json.decode("{\"ok\":true,\"nums\":[1,2.5],\"msg\":\"hi\"}") ! panic("bad json")

@@ -224,7 +224,7 @@ struct ExtRange {
         if tag >= 0xcc && tag <= 0xce : return Kind.int
         if tag == 0xcf {
             if remaining_bytes(this.source, p) >= 2 {
-                let hi = this.source.get(p + 1) !? 0
+                let hi = this.source.get(p + 1) ! 0
                 if (hi & 0x80) != 0 : return Kind.uint
                 return Kind.int
             }

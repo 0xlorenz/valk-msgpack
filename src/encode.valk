@@ -248,8 +248,7 @@ use valk.mem
 
 fn pointer_identity[T](value: T) uint $inline {
     #if T.$is_pointer
-    @unsafe
-    return mem.identity(value.@cast(ptr))
+    @unsafe : return mem.identity(value.@cast(ptr))
     #else
     #error "pointer_identity requires a pointer type"
     #end
@@ -258,7 +257,7 @@ fn pointer_identity[T](value: T) uint $inline {
 fn cycle_contains_fixed(stack: local &[uint], stack_len: uint, id: uint) bool $inline {
     let i: uint = 0
     while i < stack_len {
-        if (stack.get(i) !? 0) == id : return true
+        if (stack.get(i) ! 0) == id : return true
         i++
     }
     return false
@@ -268,7 +267,7 @@ fn cycle_push_checked(stack: local mut &[uint], overflow: local mut &?Array[uint
     let fixed_lim = stack_len < stack.length ? stack_len : stack.length
     let i: uint = 0
     while i < fixed_lim {
-        if (stack.get(i) !? 0) == id : return false
+        if (stack.get(i) ! 0) == id : return false
         i++
     }
     if stack_len > stack.length {

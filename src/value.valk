@@ -428,7 +428,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
 
     /// Returns the integer held as `i64`, or `0` when not convertible.
     + get int: i64 {
-        return this.int_value() !? 0
+        return this.int_value() ! 0
     }
 
     /// Returns the integer held as `i64`, accepting `int` or `uint <= i64.$max`.
@@ -445,7 +445,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
 
     /// Returns the integer held as `u64`, or `0` when negative or not an integer.
     + get uint: u64 {
-        return this.uint_value() !? 0
+        return this.uint_value() ! 0
     }
 
     /// Returns the integer held as `u64`, accepting `uint` or non-negative `int`.
@@ -462,7 +462,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
 
     /// Returns the number held as `f64`, or `0.0` when not a number.
     + get float: f64 {
-        return this.float_value() !? 0.0
+        return this.float_value() ! 0.0
     }
 
     /// Returns the number held as `f64`, accepting `float`, `int`, or `uint`.
@@ -475,7 +475,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
 
     /// Returns the number held as `f32`, or `0.0` when not a number.
     + get float32: f32 {
-        return this.float32_value() !? 0.0
+        return this.float32_value() ! 0.0
     }
 
     /// Returns the number held as `f32`, throwing `.type_mismatch` on overflow or non-number.
@@ -699,7 +699,7 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
             match key {
                 uint as idx => {
                     let arr = this.array_val
-                    if isset(arr) : return arr.get(idx) !? Value.nil()
+                    if isset(arr) : return arr.get(idx) ! Value.nil()
                 }
                 default => return Value.nil()
             }
@@ -814,8 +814,8 @@ fn values_equal(a: Value, b: Value, depth: uint, stack_a: local mut &[uint], sta
             // Coinductive cycle guard: if this pair is already being compared, assume equal
             let k: uint = 0
             while k < depth {
-                let sa = stack_a.get(k) !? 0
-                let sb = stack_b.get(k) !? 0
+                let sa = stack_a.get(k) ! 0
+                let sb = stack_b.get(k) ! 0
                 if sa == id_a && sb == id_b : return true
                 k++
             }
@@ -845,8 +845,8 @@ fn values_equal(a: Value, b: Value, depth: uint, stack_a: local mut &[uint], sta
             if map_a.length != map_b.length : return false
             let k: uint = 0
             while k < depth {
-                let sa = stack_a.get(k) !? 0
-                let sb = stack_b.get(k) !? 0
+                let sa = stack_a.get(k) ! 0
+                let sb = stack_b.get(k) ! 0
                 if sa == id_a && sb == id_b : return true
                 k++
             }
@@ -1024,7 +1024,7 @@ fn format_quoted_string(s: String, buf: ByteBuffer) {
 fn stack_contains(stack: local &[uint], len: uint, id: uint) bool $inline {
     let i: uint = 0
     while i < len {
-        if (stack.get(i) !? 0) == id : return true
+        if (stack.get(i) ! 0) == id : return true
         i++
     }
     return false
@@ -1043,10 +1043,10 @@ fn f64_to_f32_checked(value: f64) f32 !Error {
 }
 
 fn read_be_u32_slice(data: local &[u8], offset: uint) u32 {
-    let b0 = (data.get(offset) !? 0).to(u32)
-    let b1 = (data.get(offset + 1) !? 0).to(u32)
-    let b2 = (data.get(offset + 2) !? 0).to(u32)
-    let b3 = (data.get(offset + 3) !? 0).to(u32)
+    let b0 = (data.get(offset) ! 0).to(u32)
+    let b1 = (data.get(offset + 1) ! 0).to(u32)
+    let b2 = (data.get(offset + 2) ! 0).to(u32)
+    let b3 = (data.get(offset + 3) ! 0).to(u32)
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
 }
 
