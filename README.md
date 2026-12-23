@@ -181,3 +181,7 @@ Full API reference is generated in [docs/api.md](docs/api.md) and [docs/api-full
 
 `make lint` checks sources with `--deny-warnings`, `make test` runs the test suite,
 `make example` runs the example, and `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
