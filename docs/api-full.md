@@ -60,6 +60,10 @@ The kind of a decoded or constructed MessagePack `Value`.
 + fn decode(data: local &[u8], max_depth: uint (MAX_DEPTH)) Value !Error
 // Decodes all concatenated MessagePack values from `data` until the end of input.
 + fn decode_all(data: local &[u8], max_depth: uint (MAX_DEPTH)) Array[Value] !Error
+// Decodes all concatenated MessagePack values from `data` until the end of input directly into `Array[T]` without allocating intermediate `Value` trees.
++ fn decode_all_to[T](data: local &[u8], max_depth: uint (MAX_DEPTH)) Array[T] !Error
+// Decodes all concatenated MessagePack values from `data` directly into `Array[T]` using `options`.
++ fn decode_all_to_with[T](data: local &[u8], options: DecodeOptions) Array[T] !Error
 // Decodes all concatenated MessagePack values from `data` using `options`.
 + fn decode_all_with(data: local &[u8], options: DecodeOptions) Array[Value] !Error
 // Reads and decodes a single MessagePack value from `reader`.
@@ -76,16 +80,38 @@ The kind of a decoded or constructed MessagePack `Value`.
 + fn encode[T](value: T) String
 // Encodes `value` directly into the caller-provided mutable byte slice `out` without heap allocations (for built-in types), returning the number of bytes written.
 + fn encode_in(value: $T, out: local mut &[u8], max_depth: uint (MAX_DEPTH)) uint !Error
+// Encodes `value` directly into the caller-provided mutable byte slice `out` using `options`, returning the number of bytes written.
++ fn encode_in_with(value: $T, out: local mut &[u8], options: EncodeOptions) uint !Error
 // Encodes `value` into MessagePack bytes and writes them to `out`, returning the byte count written.
 + fn encode_into[T](value: T, out: Writer) uint !io:IoError
+// Encodes `value` into MessagePack bytes using `options` and writes them to `out`, returning the byte count written.
++ fn encode_into_with[T](value: T, out: Writer, options: EncodeOptions) uint !io:IoError
+// Encodes `value` into MessagePack bytes using `options` (such as `struct_as_array`, `compact_floats`, `sort_map_keys`, and `max_depth`).
++ fn encode_with[T](value: T, options: EncodeOptions) String
 // Converts any supported Valk value directly into a MessagePack `Value` without an intermediate wire encode/decode round-trip.
 + fn from[T](data: T) Value
+// Parses RFC 8259 JSON text and encodes it directly into compact MessagePack bytes.
++ fn from_json(json_str: local &[u8], options: EncodeOptions (.{})) String !Error
+// Parses RFC 8259 JSON text, encodes it into MessagePack bytes using `options`, and writes them to `out`, returning the number of MessagePack bytes written.
++ fn from_json_into(json_str: local &[u8], out: Writer, options: EncodeOptions (.{})) uint !StreamError
+// Converts any supported Valk value directly into a MessagePack `Value` using `options` (such as `struct_as_array`, `compact_floats`, `sort_map_keys`, and `max_depth`).
++ fn from_with[T](data: T, options: EncodeOptions) Value
+// Transcodes a single MessagePack value in `data` directly into RFC 8259 JSON text without constructing an intermediate `Value` tree.
++ fn to_json(data: local &[u8], options: DecodeOptions (.{})) String !Error
+// Transcodes a single MessagePack value in `data` directly into JSON and writes it to `out`, returning the number of JSON bytes written.
++ fn to_json_into(data: local &[u8], out: Writer, options: DecodeOptions (.{})) uint !StreamError
 // Fallibly encodes `value` into MessagePack bytes.
 + fn try_encode(value: $T, max_depth: uint (MAX_DEPTH)) String !Error
 // Fallibly encodes `value` and appends the bytes to `out`, returning the byte count written.
 + fn try_encode_buffer(value: $T, out: ByteBuffer, max_depth: uint (MAX_DEPTH)) uint !Error
+// Fallibly encodes `value` using `options` and appends the bytes to `out`, returning the byte count written.
++ fn try_encode_buffer_with(value: $T, out: ByteBuffer, options: EncodeOptions) uint !Error
 // Fallibly encodes `value` and writes all bytes to `out`, returning the byte count written.
 + fn try_encode_into(value: $T, out: Writer, max_depth: uint (MAX_DEPTH)) uint !StreamError
+// Fallibly encodes `value` using `options` and writes all bytes to `out`, returning the byte count written.
++ fn try_encode_into_with(value: $T, out: Writer, options: EncodeOptions) uint !StreamError
+// Fallibly encodes `value` into MessagePack bytes using `options`.
++ fn try_encode_with(value: $T, options: EncodeOptions) String !Error
 // Validates that `data` contains exactly one well-formed MessagePack value respecting `options`, without allocating a `Value` tree.
 + fn validate(data: local &[u8], options: DecodeOptions (.{})) void !Error
 // Validates a concatenated stream of zero or more MessagePack values in `data` respecting `options`, without allocating a `Value` tree. Returns the number of top-level values validated.
@@ -105,6 +131,19 @@ extra bytes remain after the decoded value.
 Decodes all concatenated MessagePack values from `data` until the end of input.
 
 Returns an empty array for empty input. Throws on any truncated or malformed value.
+
+### decode_all_to
+
+Decodes all concatenated MessagePack values from `data` until the end of input directly
+into `Array[T]` without allocating intermediate `Value` trees.
+
+Returns an empty array for empty input.
+
+### decode_all_to_with
+
+Decodes all concatenated MessagePack values from `data` directly into `Array[T]` using `options`.
+
+Returns an empty array for empty input. Element limits apply cumulatively across the stream.
 
 ### decode_all_with
 
@@ -162,6 +201,11 @@ allocations (for built-in types), returning the number of bytes written.
 Throws `.truncated` if `out` is too small, `.depth_limit` on cycles or nesting deeper than
 `max_depth`, and `.invalid_format` on invalid `Timestamp` nanoseconds or oversized lengths.
 
+### encode_in_with
+
+Encodes `value` directly into the caller-provided mutable byte slice `out` using `options`,
+returning the number of bytes written.
+
 ### encode_into
 
 Encodes `value` into MessagePack bytes and writes them to `out`, returning the byte count written.
@@ -169,15 +213,66 @@ Encodes `value` into MessagePack bytes and writes them to `out`, returning the b
 When `out` is a `ByteBuffer`, bytes are appended directly without an extra copy.
 For generic `io.Writer` targets, retries short writes until all bytes are written.
 
+### encode_into_with
+
+Encodes `value` into MessagePack bytes using `options` and writes them to `out`,
+returning the byte count written.
+
+### encode_with
+
+Encodes `value` into MessagePack bytes using `options` (such as `struct_as_array`,
+`compact_floats`, `sort_map_keys`, and `max_depth`).
+
+Replaces cyclic references or values exceeding `options.max_depth` with `nil`.
+
 ### from
 
 Converts any supported Valk value directly into a MessagePack `Value` without an
 intermediate wire encode/decode round-trip.
 
 Supports primitives, strings, `Binary`, `ByteBuffer`, `Ext`, `Timestamp`, `time.DateTime`,
-`json.Value`, nullables, containers (`Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`),
-enums (signed/unsigned integer and String-backed), structs, and classes (honoring
-`$tag(msgpack: ...)` and `$tag(omitempty)`).
+`json.Value`, nullables, containers (`Array`, `HashMap`, `FlatMap`, `BTreeMap`, `HashSet`,
+`BTreeSet`, `Deque`), enums (signed/unsigned integer and String-backed), structs, and classes
+(honoring `$tag(msgpack: ...)` and `$tag(omitempty)`).
+
+### from_json
+
+Parses RFC 8259 JSON text and encodes it directly into compact MessagePack bytes.
+
+Honors `options` (such as `compact_floats`, `sort_map_keys`, and `max_depth`).
+
+### from_json_into
+
+Parses RFC 8259 JSON text, encodes it into MessagePack bytes using `options`, and writes
+them to `out`, returning the number of MessagePack bytes written.
+
+### from_with
+
+Converts any supported Valk value directly into a MessagePack `Value` using `options`
+(such as `struct_as_array`, `compact_floats`, `sort_map_keys`, and `max_depth`).
+
+### to_json
+
+Transcodes a single MessagePack value in `data` directly into RFC 8259 JSON text without
+constructing an intermediate `Value` tree.
+
+Conversion rules:
+- `nil` -> `null`, `bool` -> `true`/`false`, `int`/`uint` -> exact integer digits, `float` -> JSON number
+- `str` -> escaped JSON string
+- `bin` -> standard base64-encoded JSON string
+- `ext` type `-1` (Timestamp) -> RFC 3339 UTC string (or `{"$ext":{"type":-1,"data":"..."}}` if malformed/out of range)
+- Other `ext` -> `{"$ext":{"type":N,"data":"<base64>"}}`
+- `map` keys: strings, integers, booleans, and `nil` are stringified as JSON keys; compound keys throw `.type_mismatch`
+- Non-finite floats (`NaN`, `±Infinity`) throw `.invalid_format` (invalid in JSON)
+
+Enforces all safety limits and validation flags in `options`, including trailing-byte detection.
+
+### to_json_into
+
+Transcodes a single MessagePack value in `data` directly into JSON and writes it to `out`,
+returning the number of JSON bytes written.
+
+Fast-paths `ByteBuffer` targets directly and rolls back on error.
 
 ### try_encode
 
@@ -193,12 +288,26 @@ Fallibly encodes `value` and appends the bytes to `out`, returning the byte coun
 
 If encoding fails, `out` is truncated back to its original length before returning the error.
 
+### try_encode_buffer_with
+
+Fallibly encodes `value` using `options` and appends the bytes to `out`, returning the byte count written.
+
+If encoding fails, `out` is truncated back to its original length before returning the error.
+
 ### try_encode_into
 
 Fallibly encodes `value` and writes all bytes to `out`, returning the byte count written.
 
 Retries short writes on generic `io.Writer` targets and rolls back `ByteBuffer` targets on
 encoding error.
+
+### try_encode_into_with
+
+Fallibly encodes `value` using `options` and writes all bytes to `out`, returning the byte count written.
+
+### try_encode_with
+
+Fallibly encodes `value` into MessagePack bytes using `options`.
 
 ### validate
 
@@ -260,6 +369,8 @@ Creates a `Binary` by copying `data`.
 ```js
 // Configuration options controlling safety limits and validation during decoding.
 + struct DecodeOptions {
+    // Maximum length/entry count allowed for any single `array` or `map` (`0` = unlimited).
+    + max_collection_size: uint
     // Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
     + max_depth: uint
     // Maximum total decoded values/entries across a payload (`0` = unlimited, default `1_000_000`).
@@ -270,14 +381,18 @@ Creates a `Binary` by copying `data`.
     + max_string_bytes: uint
     // When true, map decoding rejects duplicate keys within the same map.
     + reject_duplicate_keys: bool
-    // When true, typed class/struct decoding rejects maps containing unknown fields.
+    // When true, typed class/struct decoding rejects maps containing unknown fields (or extra trailing array elements in `struct_as_array` mode).
     + reject_unknown_fields: bool
+    // When true, decoding into `f32` rejects `float 64` or integer values that cannot be represented losslessly in 32-bit float.
+    + strict_float32: bool
+    // When true, typed class/struct decoding reads structs/classes from positional MessagePack arrays instead of maps.
+    + struct_as_array: bool
     // When true, validates that every decoded MessagePack `str` contains valid UTF-8.
     + validate_utf8: bool
 
     // Returns options with strict validation enabled (UTF-8, no unknown fields, no duplicate keys).
     + static fn strict() DecodeOptions
-    // Returns options with element and payload byte limits disabled (for trusted large inputs).
+    // Returns options with element, collection, and payload byte limits disabled (for trusted large inputs).
     + static fn unlimited() DecodeOptions
 }
 ```
@@ -286,8 +401,12 @@ Creates a `Binary` by copying `data`.
 
 Configuration options controlling safety limits and validation during decoding.
 
-A limit of `0` for `max_elements`, `max_string_bytes`, or `max_payload_bytes` disables
-that limit. `max_depth` is clamped to `1024` to protect the stack.
+A limit of `0` for `max_elements`, `max_collection_size`, `max_string_bytes`, or
+`max_payload_bytes` disables that limit. `max_depth` is clamped to `1024` to protect the stack.
+
+#### max_collection_size
+
+Maximum length/entry count allowed for any single `array` or `map` (`0` = unlimited).
 
 #### max_depth
 
@@ -311,7 +430,15 @@ When true, map decoding rejects duplicate keys within the same map.
 
 #### reject_unknown_fields
 
-When true, typed class/struct decoding rejects maps containing unknown fields.
+When true, typed class/struct decoding rejects maps containing unknown fields (or extra trailing array elements in `struct_as_array` mode).
+
+#### strict_float32
+
+When true, decoding into `f32` rejects `float 64` or integer values that cannot be represented losslessly in 32-bit float.
+
+#### struct_as_array
+
+When true, typed class/struct decoding reads structs/classes from positional MessagePack arrays instead of maps.
 
 #### validate_utf8
 
@@ -323,7 +450,7 @@ Returns options with strict validation enabled (UTF-8, no unknown fields, no dup
 
 #### unlimited
 
-Returns options with element and payload byte limits disabled (for trusted large inputs).
+Returns options with element, collection, and payload byte limits disabled (for trusted large inputs).
 
 ```js
 // Stateful streaming MessagePack decoder over a byte slice (`String`, `ByteBuffer`, or `&[u8]`).
@@ -341,6 +468,8 @@ Returns options with element and payload byte limits disabled (for trusted large
     + fn decode() Value !Error
     // Decodes all remaining MessagePack values from the current position until EOF.
     + fn decode_all() Array[Value] !Error
+    // Decodes all remaining MessagePack values from the current position until EOF directly into `Array[T]`.
+    + fn decode_all_to[T]() Array[T] !Error
     // Decodes the next MessagePack value from the stream directly into `T` and advances `pos`.
     + fn decode_to[T]() T !Error
     // Creates a new decoder over byte slice `source` with optional `options`.
@@ -357,7 +486,7 @@ Returns options with element and payload byte limits disabled (for trusted large
     + fn peek_tag() u8 !Error
     // Advances past the next complete MessagePack value and returns a zero-copy `&[u8]` slice covering its exact encoded wire bytes. Leaves `pos` unchanged on error.
     + fn raw_frame() &[u8] !Error
-    // Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes, advances `pos`, and returns the element count.
+    // Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes and `options.max_collection_size`, advances `pos`, and returns the element count.
     + fn read_array_header() uint !Error
     // Reads a MessagePack binary payload into a `String` and advances `pos`.
     + fn read_bin() String !Error
@@ -375,7 +504,7 @@ Returns options with element and payload byte limits disabled (for trusted large
     + fn read_f64() f64 !Error
     // Reads a signed 64-bit integer from any compatible MessagePack integer format and advances `pos`.
     + fn read_int() i64 !Error
-    // Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes, advances `pos`, and returns the key/value pair count.
+    // Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes and `options.max_collection_size`, advances `pos`, and returns the key/value pair count.
     + fn read_map_header() uint !Error
     // Reads a MessagePack `nil` (`0xc0`) and advances `pos`.
     + fn read_nil() void !Error
@@ -393,6 +522,8 @@ Returns options with element and payload byte limits disabled (for trusted large
     + fn reset() void
     // Replaces the source byte slice and resets the cursor to byte 0 for decoder reuse.
     + fn reset_with(source: &[u8]) void
+    // Replaces the decoder's `options` and keeps `max_depth` synchronized with `options.max_depth`.
+    + fn set_options(options: DecodeOptions) void
     // Skips the next complete MessagePack value without allocating a `Value` tree and advances `pos`.
     + fn skip() void !Error
 }
@@ -433,6 +564,10 @@ Leaves `pos` unchanged on error.
 #### decode_all
 
 Decodes all remaining MessagePack values from the current position until EOF.
+
+#### decode_all_to
+
+Decodes all remaining MessagePack values from the current position until EOF directly into `Array[T]`.
 
 #### decode_to
 
@@ -475,8 +610,8 @@ covering its exact encoded wire bytes. Leaves `pos` unchanged on error.
 
 #### read_array_header
 
-Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes,
-advances `pos`, and returns the element count.
+Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes and
+`options.max_collection_size`, advances `pos`, and returns the element count.
 
 #### read_bin
 
@@ -506,6 +641,8 @@ Enforces `options.max_payload_bytes`.
 
 Reads a 32-bit float (accepting `float 32`, range-checked `float 64`, or integers) and advances `pos`.
 
+When `options.strict_float32` is true, rejects `float 64` or integers that lose precision in `f32`.
+
 #### read_f64
 
 Reads a 64-bit float (accepting `float 64`, `float 32`, or integers) and advances `pos`.
@@ -516,8 +653,8 @@ Reads a signed 64-bit integer from any compatible MessagePack integer format and
 
 #### read_map_header
 
-Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes,
-advances `pos`, and returns the key/value pair count.
+Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes and
+`options.max_collection_size`, advances `pos`, and returns the key/value pair count.
 
 #### read_nil
 
@@ -553,6 +690,10 @@ Resets the cursor back to byte 0.
 
 Replaces the source byte slice and resets the cursor to byte 0 for decoder reuse.
 
+#### set_options
+
+Replaces the decoder's `options` and keeps `max_depth` synchronized with `options.max_depth`.
+
 #### skip
 
 Skips the next complete MessagePack value without allocating a `Value` tree and advances `pos`.
@@ -560,10 +701,67 @@ Skips the next complete MessagePack value without allocating a `Value` tree and 
 Enforces all limits and validation flags in `options`. Leaves `pos` unchanged on error.
 
 ```js
+// Configuration options controlling encoding behavior and safety limits.
++ struct EncodeOptions {
+    // When true, encodes `f64` values as `float 32` when lossless.
+    + compact_floats: bool
+    // Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
+    + max_depth: uint
+    // When true, sorts map keys deterministically for canonical output.
+    + sort_map_keys: bool
+    // When true, encodes structs/classes as positional arrays instead of maps.
+    + struct_as_array: bool
+
+    // Returns options for deterministic canonical encoding (`sort_map_keys: true`).
+    + static fn canonical() EncodeOptions
+    // Returns options for compact encoding (`struct_as_array: true`, `compact_floats: true`).
+    + static fn compact() EncodeOptions
+}
+```
+
+### EncodeOptions
+
+Configuration options controlling encoding behavior and safety limits.
+
+- `max_depth`: maximum container nesting depth (defaults to `MAX_DEPTH = 128`, clamped to `1024`).
+- `struct_as_array`: when true, encodes structs and classes as compact positional MessagePack
+  arrays `[field0, field1, ...]` instead of key/value maps (still skipping `$tag(msgpack: "-")`).
+- `compact_floats`: when true, encodes `f64` values as 32-bit `float 32` (`0xca`) whenever
+  they round-trip through `f32` without precision loss.
+- `sort_map_keys`: when true, sorts map entries deterministically by key before encoding
+  for canonical/reproducible output (`HashMap`, `FlatMap`, `Map[Value]`, `Value` maps, `json.Value` maps).
+
+#### compact_floats
+
+When true, encodes `f64` values as `float 32` when lossless.
+
+#### max_depth
+
+Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
+
+#### sort_map_keys
+
+When true, sorts map keys deterministically for canonical output.
+
+#### struct_as_array
+
+When true, encodes structs/classes as positional arrays instead of maps.
+
+#### canonical
+
+Returns options for deterministic canonical encoding (`sort_map_keys: true`).
+
+#### compact
+
+Returns options for compact encoding (`struct_as_array: true`, `compact_floats: true`).
+
+```js
 // Streaming MessagePack encoder writing sequentially into a `ByteBuffer`.
 + class Encoder {
     // Underlying output buffer.
     + buffer: ByteBuffer
+    // Encoding options applied by `encode` and `try_encode`.
+    + options: EncodeOptions
 
     // Clears the underlying buffer for reuse.
     + fn clear() void
@@ -575,8 +773,14 @@ Enforces all limits and validation flags in `options`. Leaves `pos` unchanged on
     + get length: uint
     // Creates a new encoder backed by a fresh `ByteBuffer`.
     + static fn new(capacity: uint (128)) Encoder
+    // Creates a new encoder backed by a fresh `ByteBuffer` with custom `options`.
+    + static fn new_with(options: EncodeOptions, capacity: uint (128)) Encoder
+    // Resets the encoder buffer for reuse (retains allocated capacity).
+    + fn reset() void
     // Creates an encoder that appends directly to an existing `ByteBuffer`.
     + static fn to_buffer(buffer: ByteBuffer) Encoder
+    // Creates an encoder that appends directly to `buffer` with custom `options`.
+    + static fn to_buffer_with(buffer: ByteBuffer, options: EncodeOptions) Encoder
     // Copies the encoded bytes into a new `String`.
     + fn to_string() String
     // Fallibly encodes `value` and appends it to the stream; rolls back on error.
@@ -599,6 +803,8 @@ Enforces all limits and validation flags in `options`. Leaves `pos` unchanged on
     + fn write_f32(v: f32) void
     // Writes a 64-bit IEEE 754 float (`0xcb`).
     + fn write_f64(v: f64) void
+    // Writes `v` as a 32-bit float (`0xca`) if lossless, or a 64-bit float (`0xcb`) otherwise.
+    + fn write_f64_compact(v: f64) void
     // Writes a signed 64-bit integer in shortest MessagePack form.
     + fn write_int(v: i64) void
     // Writes a map header for `count` upcoming key/value pairs (`fixmap` / `map 16` / `map 32`).
@@ -629,6 +835,10 @@ wire payloads without constructing intermediate `Value` trees.
 
 Underlying output buffer.
 
+#### options
+
+Encoding options applied by `encode` and `try_encode`.
+
 #### clear
 
 Clears the underlying buffer for reuse.
@@ -649,9 +859,21 @@ Returns the number of bytes written so far.
 
 Creates a new encoder backed by a fresh `ByteBuffer`.
 
+#### new_with
+
+Creates a new encoder backed by a fresh `ByteBuffer` with custom `options`.
+
+#### reset
+
+Resets the encoder buffer for reuse (retains allocated capacity).
+
 #### to_buffer
 
 Creates an encoder that appends directly to an existing `ByteBuffer`.
+
+#### to_buffer_with
+
+Creates an encoder that appends directly to `buffer` with custom `options`.
 
 #### to_string
 
@@ -696,6 +918,10 @@ Writes a 32-bit IEEE 754 float (`0xca`).
 #### write_f64
 
 Writes a 64-bit IEEE 754 float (`0xcb`).
+
+#### write_f64_compact
+
+Writes `v` as a 32-bit float (`0xca`) if lossless, or a 64-bit float (`0xcb`) otherwise.
 
 #### write_int
 
@@ -881,6 +1107,8 @@ Creates a `MapEntry` with `key` and `value`.
     + fn next() ?Value !StreamError
     // Reads and decodes the next MessagePack value from the stream directly into `T`, or returns `null` on clean EOF.
     + fn next_to[T]() ?T !StreamError
+    // Replaces the underlying `io.Reader` and resets stream state while reusing internal buffers.
+    + fn reset(reader: Reader) void
     // Skips the next complete MessagePack value in the stream; returns `false` on clean EOF.
     + fn skip() bool !StreamError
 }
@@ -921,9 +1149,148 @@ Reads and decodes the next MessagePack value from the stream, or returns `null` 
 
 Reads and decodes the next MessagePack value from the stream directly into `T`, or returns `null` on clean EOF.
 
+#### reset
+
+Replaces the underlying `io.Reader` and resets stream state while reusing internal buffers.
+
 #### skip
 
 Skips the next complete MessagePack value in the stream; returns `false` on clean EOF.
+
+```js
+// Buffered streaming MessagePack encoder writing to any `io.Writer` (files, sockets, pipes).
++ class StreamEncoder {
+    // Encoding options applied to every encoded value.
+    + options: EncodeOptions
+
+    // Number of bytes currently buffered awaiting `flush()`.
+    + get buffered_bytes: uint
+    // Total bytes written (both flushed and currently buffered).
+    + get bytes_written: uint
+    // Fallibly encodes `value` into the stream buffer and auto-flushes when full.
+    + fn encode(value: $T) void !StreamError
+    // Flushes all buffered bytes to the underlying `io.Writer`.
+    + fn flush() void !io:IoError
+    // Creates a new buffered streaming encoder targeting `writer`.
+    + static fn new(writer: Writer, options: EncodeOptions (.{}), buffer_size: uint (4096)) StreamEncoder
+    // Replaces the target `io.Writer`, clears any buffered bytes, and resets counters while retaining buffer capacity.
+    + fn reset(writer: Writer) void
+    // Writes an array header for `count` upcoming elements (`fixarray` / `array 16` / `array 32`).
+    + fn write_array_header(count: uint) void !StreamError
+    // Writes raw binary bytes (`bin 8` / `bin 16` / `bin 32`).
+    + fn write_bin(v: local &[u8]) void !StreamError
+    // Writes a MessagePack boolean.
+    + fn write_bool(v: bool) void !StreamError
+    // Writes an extension value (`fixext 1/2/4/8/16` or `ext 8/16/32`).
+    + fn write_ext(ext_type: i8, data: local &[u8]) void !StreamError
+    // Writes a 32-bit IEEE 754 float (`0xca`).
+    + fn write_f32(v: f32) void !StreamError
+    // Writes a 64-bit IEEE 754 float (`0xcb`, or `0xca` when `options.compact_floats` is true and lossless).
+    + fn write_f64(v: f64) void !StreamError
+    // Writes a signed 64-bit integer in shortest MessagePack form.
+    + fn write_int(v: i64) void !StreamError
+    // Writes a map header for `count` upcoming key/value pairs (`fixmap` / `map 16` / `map 32`).
+    + fn write_map_header(count: uint) void !StreamError
+    // Writes a MessagePack `nil` (`0xc0`).
+    + fn write_nil() void !StreamError
+    // Appends raw pre-encoded MessagePack bytes verbatim.
+    + fn write_raw(data: local &[u8]) void !StreamError
+    // Writes a UTF-8 string (`fixstr` / `str 8` / `str 16` / `str 32`).
+    + fn write_str(v: local &[u8]) void !StreamError
+    // Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
+    + fn write_timestamp(ts: Timestamp) void !StreamError
+    // Writes an unsigned 64-bit integer in shortest MessagePack form.
+    + fn write_uint(v: u64) void !StreamError
+}
+```
+
+### StreamEncoder
+
+Buffered streaming MessagePack encoder writing to any `io.Writer` (files, sockets, pipes).
+
+Batches encoded values into an internal reusable `ByteBuffer` and flushes automatically once
+the buffer reaches `buffer_size`. Always call `flush()` when done writing to drain remaining
+buffered bytes to the underlying `io.Writer`.
+
+#### options
+
+Encoding options applied to every encoded value.
+
+#### buffered_bytes
+
+Number of bytes currently buffered awaiting `flush()`.
+
+#### bytes_written
+
+Total bytes written (both flushed and currently buffered).
+
+#### encode
+
+Fallibly encodes `value` into the stream buffer and auto-flushes when full.
+
+#### flush
+
+Flushes all buffered bytes to the underlying `io.Writer`.
+
+#### new
+
+Creates a new buffered streaming encoder targeting `writer`.
+
+#### reset
+
+Replaces the target `io.Writer`, clears any buffered bytes, and resets counters while retaining buffer capacity.
+
+#### write_array_header
+
+Writes an array header for `count` upcoming elements (`fixarray` / `array 16` / `array 32`).
+
+#### write_bin
+
+Writes raw binary bytes (`bin 8` / `bin 16` / `bin 32`).
+
+#### write_bool
+
+Writes a MessagePack boolean.
+
+#### write_ext
+
+Writes an extension value (`fixext 1/2/4/8/16` or `ext 8/16/32`).
+
+#### write_f32
+
+Writes a 32-bit IEEE 754 float (`0xca`).
+
+#### write_f64
+
+Writes a 64-bit IEEE 754 float (`0xcb`, or `0xca` when `options.compact_floats` is true and lossless).
+
+#### write_int
+
+Writes a signed 64-bit integer in shortest MessagePack form.
+
+#### write_map_header
+
+Writes a map header for `count` upcoming key/value pairs (`fixmap` / `map 16` / `map 32`).
+
+#### write_nil
+
+Writes a MessagePack `nil` (`0xc0`).
+
+#### write_raw
+
+Appends raw pre-encoded MessagePack bytes verbatim.
+
+#### write_str
+
+Writes a UTF-8 string (`fixstr` / `str 8` / `str 16` / `str 32`).
+
+#### write_timestamp
+
+Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
+
+#### write_uint
+
+Writes an unsigned 64-bit integer in shortest MessagePack form.
 
 ```js
 // Thrown by streaming I/O APIs (`StreamDecoder`, `decode_from`, `try_encode_into`) that can fail with either an underlying `io.IoError` or a `msgpack.Error`.
@@ -966,6 +1333,8 @@ Human-readable error message.
     // Whole seconds since the Unix epoch (may be negative for dates before 1970).
     + seconds: i64
 
+    // Compares two timestamps chronologically, returning `-1`, `0`, or `1`.
+    + fn compare(other: Timestamp) int
     // Returns true when both timestamps represent the exact same instant.
     + fn equals(other: Timestamp) bool
     // Converts a `time.DateTime` to a `Timestamp` (microsecond precision).
@@ -974,14 +1343,36 @@ Human-readable error message.
     + static fn from_ext(ext: Ext) Timestamp !Error
     // Decodes a `Timestamp` from raw extension bytes (`ext_type` must be `-1` and `data` 4, 8, or 12 bytes).
     + static fn from_ext_bytes(ext_type: i8, data: local &[u8]) Timestamp !Error
+    // Creates a `Timestamp` from signed milliseconds since the Unix epoch.
+    + static fn from_unix_ms(ms: i64) Timestamp
+    // Creates a `Timestamp` from signed nanoseconds since the Unix epoch.
+    + static fn from_unix_ns(ns: i64) Timestamp
+    // Creates a `Timestamp` from signed microseconds since the Unix epoch.
+    + static fn from_unix_us(us: i64) Timestamp
+    // Returns true when this timestamp is later than `other`; backs `>`.
+    + fn greater_than(other: Timestamp) bool
+    // Returns true when this timestamp is earlier than `other`; backs `<`.
+    + fn less_than(other: Timestamp) bool
     // Creates a validated `Timestamp`, throwing `.invalid_format` if `nanoseconds > 999_999_999`.
     + static fn new(seconds: i64, nanoseconds: u32 (0)) Timestamp !Error
+    // Returns the current UTC wall-clock time as a `Timestamp` with nanosecond precision.
+    + static fn now() Timestamp
     // Converts this `Timestamp` to a UTC `time.DateTime` (truncated to microseconds).
     + fn to_datetime() DateTime !Error
     // Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
     + fn to_ext() Ext
+    // Formats this `Timestamp` as an RFC 3339 / ISO-8601 UTC string with nanosecond precision when non-zero (e.g. `"2020-01-01T00:00:00Z"` or `"2020-01-01T00:00:00.500000000Z"`).
+    + fn to_iso8601() String !Error
+    // Formats this timestamp as ISO-8601 UTC if in `DateTime` range, or `timestamp(sec.nanos)` otherwise.
+    + fn to_string() String
     // Fallibly encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
     + fn try_to_ext() Ext !Error
+    // Converts this `Timestamp` to signed milliseconds since the Unix epoch (truncated toward negative infinity).
+    + fn unix_ms() i64 !Error
+    // Converts this `Timestamp` to signed nanoseconds since the Unix epoch.
+    + fn unix_ns() i64 !Error
+    // Converts this `Timestamp` to signed microseconds since the Unix epoch (truncated toward negative infinity).
+    + fn unix_us() i64 !Error
 }
 ```
 
@@ -1001,6 +1392,10 @@ Sub-second nanoseconds in `0 .. 999_999_999`.
 
 Whole seconds since the Unix epoch (may be negative for dates before 1970).
 
+#### compare
+
+Compares two timestamps chronologically, returning `-1`, `0`, or `1`.
+
 #### equals
 
 Returns true when both timestamps represent the exact same instant.
@@ -1017,9 +1412,33 @@ Decodes a `Timestamp` from a MessagePack `Ext` (must have `type == -1` and 4, 8,
 
 Decodes a `Timestamp` from raw extension bytes (`ext_type` must be `-1` and `data` 4, 8, or 12 bytes).
 
+#### from_unix_ms
+
+Creates a `Timestamp` from signed milliseconds since the Unix epoch.
+
+#### from_unix_ns
+
+Creates a `Timestamp` from signed nanoseconds since the Unix epoch.
+
+#### from_unix_us
+
+Creates a `Timestamp` from signed microseconds since the Unix epoch.
+
+#### greater_than
+
+Returns true when this timestamp is later than `other`; backs `>`.
+
+#### less_than
+
+Returns true when this timestamp is earlier than `other`; backs `<`.
+
 #### new
 
 Creates a validated `Timestamp`, throwing `.invalid_format` if `nanoseconds > 999_999_999`.
+
+#### now
+
+Returns the current UTC wall-clock time as a `Timestamp` with nanosecond precision.
 
 #### to_datetime
 
@@ -1034,11 +1453,40 @@ Encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96
 
 Panics if `nanoseconds > 999_999_999`; use `try_to_ext()` for fallible validation.
 
+#### to_iso8601
+
+Formats this `Timestamp` as an RFC 3339 / ISO-8601 UTC string with nanosecond precision
+when non-zero (e.g. `"2020-01-01T00:00:00Z"` or `"2020-01-01T00:00:00.500000000Z"`).
+
+Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` if out of `DateTime` range.
+
+#### to_string
+
+Formats this timestamp as ISO-8601 UTC if in `DateTime` range, or `timestamp(sec.nanos)` otherwise.
+
 #### try_to_ext
 
 Fallibly encodes this timestamp as a MessagePack `Ext` (`type = -1`) in shortest 32/64/96-bit form.
 
 Throws `.invalid_format` if `nanoseconds > 999_999_999`.
+
+#### unix_ms
+
+Converts this `Timestamp` to signed milliseconds since the Unix epoch (truncated toward negative infinity).
+
+Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
+
+#### unix_ns
+
+Converts this `Timestamp` to signed nanoseconds since the Unix epoch.
+
+Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
+
+#### unix_us
+
+Converts this `Timestamp` to signed microseconds since the Unix epoch (truncated toward negative infinity).
+
+Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
 
 ```js
 // A dynamically typed MessagePack value covering every type in the MessagePack specification.
@@ -1060,8 +1508,12 @@ Throws `.invalid_format` if `nanoseconds > 999_999_999`.
     + fn bool_value() bool !Error
     // Encodes this value to MessagePack bytes.
     + fn encode() String
+    // Encodes this value directly into the caller-provided mutable byte slice `out`, returning bytes written.
+    + fn encode_in(out: local mut &[u8], max_depth: uint (MAX_DEPTH)) uint !Error
     // Encodes this value to MessagePack bytes and writes them to `out`.
     + fn encode_into(out: Writer) uint !io:IoError
+    // Encodes this value to MessagePack bytes using `options`.
+    + fn encode_with(options: EncodeOptions) String
     // Returns the ordered map entries held, or an empty array when not a map.
     + get entries: Array[MapEntry]
     // Returns the ordered map entries held, throwing `.type_mismatch` otherwise.
@@ -1098,6 +1550,8 @@ Throws `.invalid_format` if `nanoseconds > 999_999_999`.
     + static fn from_float(v: f64) Value
     // Creates a signed 64-bit integer value.
     + static fn from_int(v: i64) Value
+    // Parses RFC 8259 JSON text into a MessagePack `Value`.
+    + static fn from_json(json_str: local &[u8]) Value !Error
     // Creates a map value (`map`) from a string-keyed `Map[Value]`.
     + static fn from_map(items: Map[Value]) Value
     // Creates a UTF-8 string value (`str`).
@@ -1112,6 +1566,8 @@ Throws `.invalid_format` if `nanoseconds > 999_999_999`.
     + fn get_key(key: Value) Value !Error
     // Returns true when this value is a map containing string key `key`.
     + fn has(key: String) bool
+    // Returns true when this value is a map containing arbitrary `Value` key `key`.
+    + fn has_key(key: Value) bool
     // Returns the integer held as `i64`, or `0` when not convertible.
     + get int: i64
     // Returns the integer held as `i64`, accepting `int` or `uint <= i64.$max`.
@@ -1162,6 +1618,8 @@ Throws `.invalid_format` if `nanoseconds > 999_999_999`.
     + fn push(item: Value) void !Error
     // Removes all entries with string `key` from this map value, returning true if any entry was removed.
     + fn remove(key: String) bool
+    // Removes all entries matching arbitrary `Value` `key` from this map value, returning true if any entry was removed.
+    + fn remove_key(key: Value) bool
     // Sets string `key` to `value` on this map value (updating in place if present, appending otherwise).
     + fn set(key: String, value: Value) void !Error
     // Sets arbitrary `Value` `key` to `value` on this map value (updating in place if present, appending otherwise).
@@ -1174,6 +1632,12 @@ Throws `.invalid_format` if `nanoseconds > 999_999_999`.
     + get string: String
     // Decodes a `Timestamp` from this value if it is an `ext` with `type == -1`.
     + fn timestamp_value() Timestamp !Error
+    // Formats this MessagePack `Value` as RFC 8259 JSON text.
+    + fn to_json() String !Error
+    // Formats this MessagePack `Value` as JSON and writes it to `out`, returning bytes written.
+    + fn to_json_into(out: Writer) uint !StreamError
+    // Converts this MessagePack `Value` into a `valk.json.Value` (cycle-safe).
+    + fn to_json_value() Value
     // Formats this value as a human-readable diagnostic string (safe on cyclic values).
     + fn to_string() String
     // Converts this MessagePack `Value` into a strongly typed Valk value `T`.
@@ -1226,9 +1690,17 @@ Returns the boolean held, throwing `.type_mismatch` otherwise.
 
 Encodes this value to MessagePack bytes.
 
+#### encode_in
+
+Encodes this value directly into the caller-provided mutable byte slice `out`, returning bytes written.
+
 #### encode_into
 
 Encodes this value to MessagePack bytes and writes them to `out`.
+
+#### encode_with
+
+Encodes this value to MessagePack bytes using `options`.
 
 #### entries
 
@@ -1304,6 +1776,10 @@ Creates a 64-bit floating-point value.
 
 Creates a signed 64-bit integer value.
 
+#### from_json
+
+Parses RFC 8259 JSON text into a MessagePack `Value`.
+
 #### from_map
 
 Creates a map value (`map`) from a string-keyed `Map[Value]`.
@@ -1335,6 +1811,10 @@ Throws `.type_mismatch` when this value is not a map, or `.missing_field` when n
 #### has
 
 Returns true when this value is a map containing string key `key`.
+
+#### has_key
+
+Returns true when this value is a map containing arbitrary `Value` key `key`.
 
 #### int
 
@@ -1436,6 +1916,10 @@ Appends `item` to this array value. Throws `.type_mismatch` when this value is n
 
 Removes all entries with string `key` from this map value, returning true if any entry was removed.
 
+#### remove_key
+
+Removes all entries matching arbitrary `Value` `key` from this map value, returning true if any entry was removed.
+
 #### set
 
 Sets string `key` to `value` on this map value (updating in place if present, appending otherwise).
@@ -1463,6 +1947,21 @@ Alias for `str`: returns the UTF-8 string held, or `""` when not a string.
 #### timestamp_value
 
 Decodes a `Timestamp` from this value if it is an `ext` with `type == -1`.
+
+#### to_json
+
+Formats this MessagePack `Value` as RFC 8259 JSON text.
+
+Throws `.invalid_format` on non-finite floats (`NaN`, `±Infinity`), `.depth_limit` on
+cyclic values or depth exceeding `MAX_DEPTH`, and `.type_mismatch` on non-scalar map keys.
+
+#### to_json_into
+
+Formats this MessagePack `Value` as JSON and writes it to `out`, returning bytes written.
+
+#### to_json_value
+
+Converts this MessagePack `Value` into a `valk.json.Value` (cycle-safe).
 
 #### to_string
 

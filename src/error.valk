@@ -94,25 +94,66 @@ value MAX_DEPTH_CEILING (1024)
     }
 }
 
+/// Configuration options controlling encoding behavior and safety limits.
+///
+/// - `max_depth`: maximum container nesting depth (defaults to `MAX_DEPTH = 128`, clamped to `1024`).
+/// - `struct_as_array`: when true, encodes structs and classes as compact positional MessagePack
+///   arrays `[field0, field1, ...]` instead of key/value maps (still skipping `$tag(msgpack: "-")`).
+/// - `compact_floats`: when true, encodes `f64` values as 32-bit `float 32` (`0xca`) whenever
+///   they round-trip through `f32` without precision loss.
+/// - `sort_map_keys`: when true, sorts map entries deterministically by key before encoding
+///   for canonical/reproducible output (`HashMap`, `FlatMap`, `Map[Value]`, `Value` maps, `json.Value` maps).
++ struct EncodeOptions {
+    /// Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
+    + max_depth: uint (MAX_DEPTH)
+    /// When true, encodes structs/classes as positional arrays instead of maps.
+    + struct_as_array: bool (false)
+    /// When true, encodes `f64` values as `float 32` when lossless.
+    + compact_floats: bool (false)
+    /// When true, sorts map keys deterministically for canonical output.
+    + sort_map_keys: bool (false)
+
+    /// Returns options for compact encoding (`struct_as_array: true`, `compact_floats: true`).
+    + static fn compact() EncodeOptions {
+        return EncodeOptions {
+            struct_as_array: true
+            compact_floats: true
+        }
+    }
+
+    /// Returns options for deterministic canonical encoding (`sort_map_keys: true`).
+    + static fn canonical() EncodeOptions {
+        return EncodeOptions {
+            sort_map_keys: true
+        }
+    }
+}
+
 /// Configuration options controlling safety limits and validation during decoding.
 ///
-/// A limit of `0` for `max_elements`, `max_string_bytes`, or `max_payload_bytes` disables
-/// that limit. `max_depth` is clamped to `1024` to protect the stack.
+/// A limit of `0` for `max_elements`, `max_collection_size`, `max_string_bytes`, or
+/// `max_payload_bytes` disables that limit. `max_depth` is clamped to `1024` to protect the stack.
 + struct DecodeOptions {
     /// Maximum allowed container nesting depth (defaults to `MAX_DEPTH = 128`).
     + max_depth: uint (MAX_DEPTH)
     /// Maximum total decoded values/entries across a payload (`0` = unlimited, default `1_000_000`).
     + max_elements: uint (DEFAULT_MAX_ELEMENTS)
+    /// Maximum length/entry count allowed for any single `array` or `map` (`0` = unlimited).
+    + max_collection_size: uint (0)
     /// Maximum byte length allowed for any single `str` value (`0` = unlimited, default `64 MiB`).
     + max_string_bytes: uint (DEFAULT_MAX_STRING_BYTES)
     /// Maximum byte length allowed for any single `bin` or `ext` payload (`0` = unlimited, default `64 MiB`).
     + max_payload_bytes: uint (DEFAULT_MAX_PAYLOAD_BYTES)
     /// When true, validates that every decoded MessagePack `str` contains valid UTF-8.
     + validate_utf8: bool (false)
-    /// When true, typed class/struct decoding rejects maps containing unknown fields.
+    /// When true, typed class/struct decoding rejects maps containing unknown fields (or extra trailing array elements in `struct_as_array` mode).
     + reject_unknown_fields: bool (false)
     /// When true, map decoding rejects duplicate keys within the same map.
     + reject_duplicate_keys: bool (false)
+    /// When true, typed class/struct decoding reads structs/classes from positional MessagePack arrays instead of maps.
+    + struct_as_array: bool (false)
+    /// When true, decoding into `f32` rejects `float 64` or integer values that cannot be represented losslessly in 32-bit float.
+    + strict_float32: bool (false)
 
     /// Returns options with strict validation enabled (UTF-8, no unknown fields, no duplicate keys).
     + static fn strict() DecodeOptions {
@@ -123,11 +164,12 @@ value MAX_DEPTH_CEILING (1024)
         }
     }
 
-    /// Returns options with element and payload byte limits disabled (for trusted large inputs).
+    /// Returns options with element, collection, and payload byte limits disabled (for trusted large inputs).
     + static fn unlimited() DecodeOptions {
         return DecodeOptions {
             max_depth: MAX_DEPTH
             max_elements: 0
+            max_collection_size: 0
             max_string_bytes: 0
             max_payload_bytes: 0
         }

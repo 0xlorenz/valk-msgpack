@@ -59,6 +59,29 @@ struct ExtRange {
     return values
 }
 
+/// Decodes all concatenated MessagePack values from `data` until the end of input directly
+/// into `Array[T]` without allocating intermediate `Value` trees.
+///
+/// Returns an empty array for empty input.
++ fn decode_all_to[T](data: local &[u8], max_depth: uint (MAX_DEPTH)) Array[T] !Error {
+    let opts = DecodeOptions { max_depth: max_depth }
+    return decode_all_to_with[T](data, opts) !>
+}
+
+/// Decodes all concatenated MessagePack values from `data` directly into `Array[T]` using `options`.
+///
+/// Returns an empty array for empty input. Element limits apply cumulatively across the stream.
++ fn decode_all_to_with[T](data: local &[u8], options: DecodeOptions) Array[T] !Error {
+    let pos: uint = 0
+    let elements: uint = 0
+    let values = Array[T]{}
+    while pos < data.length {
+        let val = decode_typed_wire[T](data, &pos, 0, &elements, options) !>
+        values.append(val)
+    }
+    return values
+}
+
 /// Decodes a single MessagePack value from `data` directly into `T` without allocating an
 /// intermediate `Value` tree.
 ///
@@ -194,6 +217,12 @@ struct ExtRange {
         this.pos = 0
     }
 
+    /// Replaces the decoder's `options` and keeps `max_depth` synchronized with `options.max_depth`.
+    + fn set_options(options: DecodeOptions) {
+        this.options = options
+        this.max_depth = options.max_depth
+    }
+
     /// Returns the next MessagePack wire tag byte without advancing `pos`.
     ///
     /// Throws `.truncated` at EOF.
@@ -270,9 +299,11 @@ struct ExtRange {
     }
 
     /// Reads a 32-bit float (accepting `float 32`, range-checked `float 64`, or integers) and advances `pos`.
+    ///
+    /// When `options.strict_float32` is true, rejects `float 64` or integers that lose precision in `f32`.
     + fn read_f32() f32 !Error {
         let p = this.pos
-        let v = read_f32_raw(this.source, &p) !>
+        let v = read_f32_raw_opts(this.source, &p, this.effective_options()) !>
         this.pos = p
         return v
     }
@@ -338,20 +369,20 @@ struct ExtRange {
         return ts
     }
 
-    /// Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes,
-    /// advances `pos`, and returns the element count.
+    /// Reads an array header (`fixarray` / `array 16` / `array 32`), validates remaining bytes and
+    /// `options.max_collection_size`, advances `pos`, and returns the element count.
     + fn read_array_header() uint !Error {
         let p = this.pos
-        let count = read_array_header_raw(this.source, &p) !>
+        let count = read_array_header_opts(this.source, &p, this.effective_options()) !>
         this.pos = p
         return count
     }
 
-    /// Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes,
-    /// advances `pos`, and returns the key/value pair count.
+    /// Reads a map header (`fixmap` / `map 16` / `map 32`), validates remaining bytes and
+    /// `options.max_collection_size`, advances `pos`, and returns the key/value pair count.
     + fn read_map_header() uint !Error {
         let p = this.pos
-        let count = read_map_header_raw(this.source, &p) !>
+        let count = read_map_header_opts(this.source, &p, this.effective_options()) !>
         this.pos = p
         return count
     }
@@ -412,6 +443,20 @@ struct ExtRange {
         }
         return out
     }
+
+    /// Decodes all remaining MessagePack values from the current position until EOF directly into `Array[T]`.
+    + fn decode_all_to[T]() Array[T] !Error {
+        let out = Array[T]{}
+        let opts = this.effective_options()
+        let elements: uint = 0
+        while !this.is_eof {
+            let p = this.pos
+            let val = decode_typed_wire[T](this.source, &p, 0, &elements, opts) !>
+            this.pos = p
+            out.append(val)
+        }
+        return out
+    }
 }
 
 // ============================================================================
@@ -448,6 +493,16 @@ struct ExtRange {
     /// Total number of bytes consumed from the stream so far.
     + get bytes_consumed: uint {
         return this.consumed
+    }
+
+    /// Replaces the underlying `io.Reader` and resets stream state while reusing internal buffers.
+    + fn reset(reader: io.Reader) {
+        this.reader = reader
+        this.buf.clear()
+        this.frame_buf.clear()
+        this.pos = 0
+        this.consumed = 0
+        this.eof = false
     }
 
     - fn buffered() uint $inline {
@@ -774,6 +829,7 @@ struct ExtRange {
         if depth >= clamp_depth(this.options.max_depth) {
             throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
         }
+        check_collection_size(count, this.options, start) ! throw .msgpack(E)
         let init_cap = count < MAX_PREALLOC ? count : MAX_PREALLOC
         let items = Array[Value].new(init_cap)
         let i: uint = 0
@@ -788,6 +844,7 @@ struct ExtRange {
         if depth >= clamp_depth(this.options.max_depth) {
             throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
         }
+        check_collection_size(count, this.options, start) ! throw .msgpack(E)
         let init_cap = count < MAX_PREALLOC ? count : MAX_PREALLOC
         let entries = Array[MapEntry].new(init_cap)
         let check_dups = this.options.reject_duplicate_keys
@@ -818,6 +875,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count, this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -831,6 +889,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count, this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -929,11 +988,41 @@ struct ExtRange {
             return
         }
 
-        if tag == 0xd4 { this.read_bytes_into(out, 2) !>; return }
-        if tag == 0xd5 { this.read_bytes_into(out, 3) !>; return }
-        if tag == 0xd6 { this.read_bytes_into(out, 5) !>; return }
-        if tag == 0xd7 { this.read_bytes_into(out, 9) !>; return }
-        if tag == 0xd8 { this.read_bytes_into(out, 17) !>; return }
+        if tag == 0xd4 {
+            if this.options.max_payload_bytes > 0 && 1 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.read_bytes_into(out, 2) !>
+            return
+        }
+        if tag == 0xd5 {
+            if this.options.max_payload_bytes > 0 && 2 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.read_bytes_into(out, 3) !>
+            return
+        }
+        if tag == 0xd6 {
+            if this.options.max_payload_bytes > 0 && 4 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.read_bytes_into(out, 5) !>
+            return
+        }
+        if tag == 0xd7 {
+            if this.options.max_payload_bytes > 0 && 8 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.read_bytes_into(out, 9) !>
+            return
+        }
+        if tag == 0xd8 {
+            if this.options.max_payload_bytes > 0 && 16 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.read_bytes_into(out, 17) !>
+            return
+        }
 
         if tag == 0xd9 {
             let len = this.read_u8() !>
@@ -969,6 +1058,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count.to(uint), this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count.to(uint) {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -982,6 +1072,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count.to(uint), this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count.to(uint) {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -995,6 +1086,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count.to(uint), this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count.to(uint) {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -1009,6 +1101,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count.to(uint), this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count.to(uint) {
                 this.copy_frame_stream(out, depth + 1, elements) !>
@@ -1025,6 +1118,7 @@ struct ExtRange {
         if depth >= clamp_depth(this.options.max_depth) {
             throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
         }
+        check_collection_size(count, this.options, start) ! throw .msgpack(E)
         if this.options.reject_duplicate_keys {
             let entries = Array[MapEntry]{}
             let seen_str: ?HashSet[String] = null
@@ -1062,6 +1156,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count, this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count {
                 this.skip_stream_value(depth + 1, elements) !>
@@ -1142,11 +1237,41 @@ struct ExtRange {
         if tag == 0xcc || tag == 0xd0 { this.discard_bytes(1) !>; return }
         if tag == 0xcd || tag == 0xd1 { this.discard_bytes(2) !>; return }
 
-        if tag == 0xd4 { this.discard_bytes(2) !>; return }
-        if tag == 0xd5 { this.discard_bytes(3) !>; return }
-        if tag == 0xd6 { this.discard_bytes(5) !>; return }
-        if tag == 0xd7 { this.discard_bytes(9) !>; return }
-        if tag == 0xd8 { this.discard_bytes(17) !>; return }
+        if tag == 0xd4 {
+            if this.options.max_payload_bytes > 0 && 1 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.discard_bytes(2) !>
+            return
+        }
+        if tag == 0xd5 {
+            if this.options.max_payload_bytes > 0 && 2 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.discard_bytes(3) !>
+            return
+        }
+        if tag == 0xd6 {
+            if this.options.max_payload_bytes > 0 && 4 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.discard_bytes(5) !>
+            return
+        }
+        if tag == 0xd7 {
+            if this.options.max_payload_bytes > 0 && 8 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.discard_bytes(9) !>
+            return
+        }
+        if tag == 0xd8 {
+            if this.options.max_payload_bytes > 0 && 16 > this.options.max_payload_bytes {
+                throw .msgpack(.invalid_format("MessagePack payload exceeds max_payload_bytes limit", start))
+            }
+            this.discard_bytes(17) !>
+            return
+        }
 
         if tag == 0xd9 {
             let len = (this.read_u8() !>).to(uint)
@@ -1187,6 +1312,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count, this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count {
                 this.skip_stream_value(depth + 1, elements) !>
@@ -1199,6 +1325,7 @@ struct ExtRange {
             if depth >= clamp_depth(this.options.max_depth) {
                 throw .msgpack(.depth_limit("Maximum container nesting depth exceeded", start))
             }
+            check_collection_size(count, this.options, start) ! throw .msgpack(E)
             let i: uint = 0
             while i < count {
                 this.skip_stream_value(depth + 1, elements) !>
@@ -1285,27 +1412,41 @@ fn count_element(elements: local mut &uint, opts: DecodeOptions, offset: uint) !
     elements[0] = next
 }
 
-/// Validates RFC 3629 UTF-8 byte sequence without allocating.
+fn check_collection_size(count: uint, opts: DecodeOptions, offset: uint) !Error $inline {
+    if opts.max_collection_size > 0 && count > opts.max_collection_size {
+        throw .invalid_format("MessagePack collection exceeds max_collection_size limit", offset)
+    }
+}
+
+/// Validates RFC 3629 UTF-8 byte sequence without allocating, scanning 8-byte ASCII blocks first.
 fn is_valid_utf8(bytes: local &[u8]) bool {
     let len = bytes.length
     let i: uint = 0
+    let p = bytes.data
     while i < len {
-        let b0 = bytes.get(i) ! return false
+        // 8-byte ASCII fast path
+        while i + 8 <= len {
+            let word = @ptrv(p.@offset(i), u64)
+            if (word & 0x8080808080808080) != 0 : break
+            i += 8
+        }
+        if i >= len : break
+        let b0 = @ptrv(p, u8, i)
         if b0 < 0x80 {
             i++
             continue
         }
         if b0 >= 0xc2 && b0 <= 0xdf {
             if len - i < 2 : return false
-            let b1 = bytes.get(i + 1) ! return false
+            let b1 = @ptrv(p, u8, i + 1)
             if b1 < 0x80 || b1 > 0xbf : return false
             i += 2
             continue
         }
         if b0 >= 0xe0 && b0 <= 0xef {
             if len - i < 3 : return false
-            let b1 = bytes.get(i + 1) ! return false
-            let b2 = bytes.get(i + 2) ! return false
+            let b1 = @ptrv(p, u8, i + 1)
+            let b2 = @ptrv(p, u8, i + 2)
             if b0 == 0xe0 {
                 if b1 < 0xa0 || b1 > 0xbf : return false
             } else if b0 == 0xed {
@@ -1319,9 +1460,9 @@ fn is_valid_utf8(bytes: local &[u8]) bool {
         }
         if b0 >= 0xf0 && b0 <= 0xf4 {
             if len - i < 4 : return false
-            let b1 = bytes.get(i + 1) ! return false
-            let b2 = bytes.get(i + 2) ! return false
-            let b3 = bytes.get(i + 3) ! return false
+            let b1 = @ptrv(p, u8, i + 1)
+            let b2 = @ptrv(p, u8, i + 2)
+            let b3 = @ptrv(p, u8, i + 3)
             if b0 == 0xf0 {
                 if b1 < 0x90 || b1 > 0xbf : return false
             } else if b0 == 0xf4 {
@@ -1528,6 +1669,7 @@ fn decode_array_opts(data: local &[u8], pos: local mut &uint, count: uint, depth
     if depth >= clamp_depth(opts.max_depth) {
         throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
+    check_collection_size(count, opts, start) !>
     let remain = remaining_bytes(data, pos[0])
     if count > remain {
         throw .truncated("Unexpected end of input while decoding array", pos[0])
@@ -1546,6 +1688,7 @@ fn decode_map_opts(data: local &[u8], pos: local mut &uint, count: uint, depth: 
     if depth >= clamp_depth(opts.max_depth) {
         throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
+    check_collection_size(count, opts, start) !>
     let remain = remaining_bytes(data, pos[0])
     if count > remain / 2 {
         throw .truncated("Unexpected end of input while decoding map", pos[0])
@@ -1692,6 +1835,7 @@ fn skip_array_opts(data: local &[u8], pos: local mut &uint, count: uint, depth: 
     if depth >= clamp_depth(opts.max_depth) {
         throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
+    check_collection_size(count, opts, start) !>
     if count > remaining_bytes(data, pos[0]) {
         throw .truncated("Unexpected end of input while skipping array", pos[0])
     }
@@ -1706,6 +1850,7 @@ fn skip_map_opts(data: local &[u8], pos: local mut &uint, count: uint, depth: ui
     if depth >= clamp_depth(opts.max_depth) {
         throw .depth_limit("Maximum container nesting depth exceeded", start)
     }
+    check_collection_size(count, opts, start) !>
     if count > remaining_bytes(data, pos[0]) / 2 {
         throw .truncated("Unexpected end of input while skipping map", pos[0])
     }
@@ -1886,6 +2031,25 @@ fn read_f64_raw(data: local &[u8], pos: local mut &uint) f64 !Error {
     throw .type_mismatch("Expected float")
 }
 
+fn read_f32_raw_opts(data: local &[u8], pos: local mut &uint, opts: DecodeOptions) f32 !Error {
+    if !opts.strict_float32 : return read_f32_raw(data, pos) !>
+    let start = pos[0]
+    let tag = read_u8(data, pos) !>
+    if tag == 0xca : return f32_from_bits(read_u32_be(data, pos) !>)
+    if tag == 0xcb {
+        let v = f64_from_bits(read_u64_be(data, pos) !>)
+        return f64_to_f32_strict(v) !>
+    }
+    if tag == 0xc1 : throw .invalid_format("Invalid MessagePack format byte 0xc1", start)
+    if tag == 0xcf {
+        let u = read_u64_be(data, pos) !>
+        return u64_to_f32_strict(u) !>
+    }
+    pos[0] = start
+    let n = read_int_raw(data, pos) !>
+    return i64_to_f32_strict(n) !>
+}
+
 fn read_f32_raw(data: local &[u8], pos: local mut &uint) f32 !Error {
     let start = pos[0]
     let tag = read_u8(data, pos) !>
@@ -1997,6 +2161,20 @@ fn read_timestamp_raw(data: local &[u8], pos: local mut &uint) Timestamp !Error 
         }
     }
     return ts
+}
+
+fn read_array_header_opts(data: local &[u8], pos: local mut &uint, opts: DecodeOptions) uint !Error {
+    let start = pos[0]
+    let count = read_array_header_raw(data, pos) !>
+    check_collection_size(count, opts, start) !>
+    return count
+}
+
+fn read_map_header_opts(data: local &[u8], pos: local mut &uint, opts: DecodeOptions) uint !Error {
+    let start = pos[0]
+    let count = read_map_header_raw(data, pos) !>
+    check_collection_size(count, opts, start) !>
+    return count
 }
 
 fn read_array_header_raw(data: local &[u8], pos: local mut &uint) uint !Error {

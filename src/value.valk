@@ -202,37 +202,180 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         }
     }
 
+    /// Returns the current UTC wall-clock time as a `Timestamp` with nanosecond precision.
+    + static fn now() Timestamp {
+        let ns = time.unix_ns()
+        return Timestamp {
+            seconds: (ns / 1_000_000_000).to(i64)
+            nanoseconds: (ns % 1_000_000_000).to(u32)
+        }
+    }
+
+    /// Creates a `Timestamp` from signed milliseconds since the Unix epoch.
+    + static fn from_unix_ms(ms: i64) Timestamp {
+        let secs = ms / 1_000
+        let rem = ms % 1_000
+        if rem < 0 {
+            secs -= 1
+            rem += 1_000
+        }
+        return Timestamp {
+            seconds: secs
+            nanoseconds: (rem * 1_000_000).to(u32)
+        }
+    }
+
+    /// Creates a `Timestamp` from signed microseconds since the Unix epoch.
+    + static fn from_unix_us(us: i64) Timestamp {
+        let secs = us / 1_000_000
+        let rem = us % 1_000_000
+        if rem < 0 {
+            secs -= 1
+            rem += 1_000_000
+        }
+        return Timestamp {
+            seconds: secs
+            nanoseconds: (rem * 1_000).to(u32)
+        }
+    }
+
+    /// Creates a `Timestamp` from signed nanoseconds since the Unix epoch.
+    + static fn from_unix_ns(ns: i64) Timestamp {
+        let secs = ns / 1_000_000_000
+        let rem = ns % 1_000_000_000
+        if rem < 0 {
+            secs -= 1
+            rem += 1_000_000_000
+        }
+        return Timestamp {
+            seconds: secs
+            nanoseconds: rem.to(u32)
+        }
+    }
+
+    /// Converts this `Timestamp` to signed milliseconds since the Unix epoch (truncated toward negative infinity).
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
+    + fn unix_ms() i64 !Error {
+        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+        }
+        let sub_ms = (this.nanoseconds / 1_000_000).to(i64)
+        if this.seconds > 9_223_372_036_854_775 || (this.seconds == 9_223_372_036_854_775 && sub_ms > 807) {
+            throw .type_mismatch("Timestamp out of i64 millisecond range")
+        }
+        if this.seconds < -9_223_372_036_854_776 || (this.seconds == -9_223_372_036_854_776 && sub_ms < 192) {
+            throw .type_mismatch("Timestamp out of i64 millisecond range")
+        }
+        if this.seconds == -9_223_372_036_854_776 {
+            return -9_223_372_036_854_775_000 - (1_000 - sub_ms)
+        }
+        return this.seconds * 1_000 + sub_ms
+    }
+
+    /// Converts this `Timestamp` to signed microseconds since the Unix epoch (truncated toward negative infinity).
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
+    + fn unix_us() i64 !Error {
+        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+        }
+        let sub_us = (this.nanoseconds / 1_000).to(i64)
+        if this.seconds > 9_223_372_036_854 || (this.seconds == 9_223_372_036_854 && sub_us > 775_807) {
+            throw .type_mismatch("Timestamp out of i64 microsecond range")
+        }
+        if this.seconds < -9_223_372_036_855 || (this.seconds == -9_223_372_036_855 && sub_us < 224_192) {
+            throw .type_mismatch("Timestamp out of i64 microsecond range")
+        }
+        if this.seconds == -9_223_372_036_855 {
+            return -9_223_372_036_854_000_000 - (1_000_000 - sub_us)
+        }
+        return this.seconds * 1_000_000 + sub_us
+    }
+
+    /// Converts this `Timestamp` to signed nanoseconds since the Unix epoch.
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` on `i64` overflow.
+    + fn unix_ns() i64 !Error {
+        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
+            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
+        }
+        let sub_ns = this.nanoseconds.to(i64)
+        if this.seconds > 9_223_372_036 || (this.seconds == 9_223_372_036 && sub_ns > 854_775_807) {
+            throw .type_mismatch("Timestamp out of i64 nanosecond range")
+        }
+        if this.seconds < -9_223_372_037 || (this.seconds == -9_223_372_037 && sub_ns < 145_224_192) {
+            throw .type_mismatch("Timestamp out of i64 nanosecond range")
+        }
+        if this.seconds == -9_223_372_037 {
+            return -9_223_372_036_000_000_000 - (1_000_000_000 - sub_ns)
+        }
+        return this.seconds * 1_000_000_000 + sub_ns
+    }
+
     /// Converts this `Timestamp` to a UTC `time.DateTime` (truncated to microseconds).
     ///
     /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` if the
     /// resulting timestamp lies outside the `i64` microsecond or `time.DateTime` range.
     + fn to_datetime() time.DateTime !Error {
-        if this.nanoseconds > MAX_TIMESTAMP_NANOS {
-            throw .invalid_format("Timestamp nanoseconds must be <= 999999999", 0)
-        }
-        let sub_us = (this.nanoseconds / 1000).to(i64)
-        // Exact i64 microsecond bounds:
-        // i64.$max =  9_223_372_036_854_775_807 -> seconds == 9_223_372_036_854, sub_us <= 775_807
-        // i64.$min = -9_223_372_036_854_775_808 -> seconds == -9_223_372_036_855, sub_us >= 224_192
-        if this.seconds > 9_223_372_036_854 || (this.seconds == 9_223_372_036_854 && sub_us > 775_807) {
-            throw .type_mismatch("Timestamp out of DateTime range")
-        }
-        if this.seconds < -9_223_372_036_855 || (this.seconds == -9_223_372_036_855 && sub_us < 224_192) {
-            throw .type_mismatch("Timestamp out of DateTime range")
-        }
-        let us: i64 = 0
-        if this.seconds == -9_223_372_036_855 {
-            // Avoid multiplying -9_223_372_036_855 * 1_000_000 which would underflow i64
-            us = -9_223_372_036_854_000_000 - (1_000_000 - sub_us)
-        } else {
-            us = this.seconds * 1_000_000 + sub_us
-        }
+        let us = this.unix_us() !>
         return time.DateTime.from_unix_us(us.to(int)) ! throw .type_mismatch("Timestamp out of DateTime range")
+    }
+
+    /// Formats this `Timestamp` as an RFC 3339 / ISO-8601 UTC string with nanosecond precision
+    /// when non-zero (e.g. `"2020-01-01T00:00:00Z"` or `"2020-01-01T00:00:00.500000000Z"`).
+    ///
+    /// Throws `.invalid_format` if `nanoseconds > 999_999_999`, or `.type_mismatch` if out of `DateTime` range.
+    + fn to_iso8601() String !Error {
+        let dt = this.to_datetime() !>
+        let buf = ByteBuffer.new(32)
+        let base = dt.format("Y-m-d\\TH:i:s")
+        buf.write(base)
+        if this.nanoseconds > 0 {
+            buf.write_byte('.')
+            format_nanos_padded(this.nanoseconds, buf)
+        }
+        buf.write_byte('Z')
+        return buf.into_string()
+    }
+
+    /// Formats this timestamp as ISO-8601 UTC if in `DateTime` range, or `timestamp(sec.nanos)` otherwise.
+    + fn to_string() String $auto {
+        return this.to_iso8601() ! {
+            let buf = ByteBuffer.new(32)
+            buf.write("timestamp(")
+            buf.write_int_ascii(this.seconds.to(int))
+            if this.nanoseconds > 0 {
+                buf.write_byte('.')
+                format_nanos_padded(this.nanoseconds, buf)
+            }
+            buf.write_byte(')')
+            return buf.into_string()
+        }
+    }
+
+    /// Compares two timestamps chronologically, returning `-1`, `0`, or `1`.
+    + fn compare(other: Timestamp) int {
+        if this.seconds < other.seconds : return -1
+        if this.seconds > other.seconds : return 1
+        if this.nanoseconds < other.nanoseconds : return -1
+        if this.nanoseconds > other.nanoseconds : return 1
+        return 0
     }
 
     /// Returns true when both timestamps represent the exact same instant.
     + fn equals(other: Timestamp) bool $eq {
         return this.seconds == other.seconds && this.nanoseconds == other.nanoseconds
+    }
+
+    /// Returns true when this timestamp is earlier than `other`; backs `<`.
+    + fn less_than(other: Timestamp) bool $lt {
+        return this.seconds < other.seconds || (this.seconds == other.seconds && this.nanoseconds < other.nanoseconds)
+    }
+
+    /// Returns true when this timestamp is later than `other`; backs `>`.
+    + fn greater_than(other: Timestamp) bool $gt {
+        return this.seconds > other.seconds || (this.seconds == other.seconds && this.nanoseconds > other.nanoseconds)
     }
 }
 
@@ -691,6 +834,23 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         return removed
     }
 
+    /// Removes all entries matching arbitrary `Value` `key` from this map value, returning true if any entry was removed.
+    + fn remove_key(key: Value) bool {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) : return false
+        let removed = false
+        let kept = Array[MapEntry]{}
+        each items as entry {
+            if entry.key == key {
+                removed = true
+            } else {
+                kept.append(entry)
+            }
+        }
+        if removed : this.entries_val = kept
+        return removed
+    }
+
     /// Returns the array element at `key` or the map value for string `key`, or `Value.nil()` when absent.
     ///
     /// Backs `value[key]`.
@@ -749,6 +909,16 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
         return false
     }
 
+    /// Returns true when this value is a map containing arbitrary `Value` key `key`.
+    + fn has_key(key: Value) bool {
+        let items = this.entries_val
+        if this.kind != Kind.map || !isset(items) : return false
+        each items as entry {
+            if entry.key == key : return true
+        }
+        return false
+    }
+
     /// Deep structural equality with cycle and depth protection; backs `==`.
     ///
     /// Signed and unsigned integers representing the same numeric value compare equal.
@@ -772,6 +942,16 @@ value MAX_TIMESTAMP_NANOS (999_999_999)
     /// Encodes this value to MessagePack bytes.
     + fn encode() String {
         return encode(this)
+    }
+
+    /// Encodes this value to MessagePack bytes using `options`.
+    + fn encode_with(options: EncodeOptions) String {
+        return encode_with(this, options)
+    }
+
+    /// Encodes this value directly into the caller-provided mutable byte slice `out`, returning bytes written.
+    + fn encode_in(out: local mut &[u8], max_depth: uint (MAX_DEPTH)) uint !Error {
+        return encode_in(this, out, max_depth) !>
     }
 
     /// Encodes this value to MessagePack bytes and writes them to `out`.
@@ -1030,6 +1210,11 @@ fn stack_contains(stack: local &[uint], len: uint, id: uint) bool $inline {
     return false
 }
 
+fn f64_fits_f32_exact(value: f64) bool $inline {
+    let f = value.to(f32)
+    return f.to(f64) == value
+}
+
 fn f64_to_f32_checked(value: f64) f32 !Error {
     let converted = value.to(f32)
     // Reject finite f64 values that overflow to f32 infinity
@@ -1040,6 +1225,68 @@ fn f64_to_f32_checked(value: f64) f32 !Error {
         }
     }
     return converted
+}
+
+fn f64_to_f32_strict(value: f64) f32 !Error {
+    if value != value : return value.to(f32)
+    let converted = value.to(f32)
+    if converted.to(f64) != value {
+        throw .type_mismatch("Float64 value cannot be represented losslessly as f32")
+    }
+    return converted
+}
+
+fn i64_to_f32_strict(value: i64) f32 !Error {
+    let f = value.to(f32)
+    if f >= 9223372036854775808.0 || f < -9223372036854775808.0 || f.to(i64) != value {
+        throw .type_mismatch("Integer cannot be represented losslessly as f32")
+    }
+    return f
+}
+
+fn u64_to_f32_strict(value: u64) f32 !Error {
+    let f = value.to(f32)
+    if f >= 18446744073709551616.0 || f < 0.0 || f.to(u64) != value {
+        throw .type_mismatch("Unsigned integer cannot be represented losslessly as f32")
+    }
+    return f
+}
+
+fn kind_sort_rank(k: Kind) int $inline {
+    return match k : int {
+        Kind.nil => 0
+        Kind.bool => 1
+        Kind.int => 2
+        Kind.uint => 2
+        Kind.float => 3
+        Kind.str => 4
+        Kind.bin => 5
+        Kind.array => 6
+        Kind.map => 7
+        Kind.ext => 8
+    }
+}
+
+fn compare_canonical_keys(a: Value, b: Value) bool {
+    let ra = kind_sort_rank(a.kind)
+    let rb = kind_sort_rank(b.kind)
+    if ra != rb : return ra < rb
+    if a.kind == Kind.str : return a.str < b.str
+    if a.kind == Kind.bin : return a.bin < b.bin
+    if a.kind == Kind.bool : return !a.bool && b.bool
+    if a.kind == Kind.int && b.kind == Kind.int : return a.int < b.int
+    if a.kind == Kind.uint && b.kind == Kind.uint : return a.uint < b.uint
+    if a.kind == Kind.int && b.kind == Kind.uint {
+        if a.int < 0 : return true
+        return a.int.to(u64) < b.uint
+    }
+    if a.kind == Kind.uint && b.kind == Kind.int {
+        if b.int < 0 : return false
+        return a.uint < b.int.to(u64)
+    }
+    if a.kind == Kind.float : return a.float < b.float
+    if a.kind == Kind.nil : return false
+    return encode(a) < encode(b)
 }
 
 fn read_be_u32_slice(data: local &[u8], offset: uint) u32 {

@@ -5,7 +5,7 @@ Pure-[Valk](https://valk-lang.dev) MessagePack encoder and decoder implementing 
 direct wire-to-type reflection powered by Valk `$tag`, zero-copy streaming primitives, and
 strict DoS/validation controls. No C or OS-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -59,23 +59,26 @@ typed errors instead of `nil` substitution on cyclic references or depth limits.
 Alongside the simple APIs, `valk-msgpack` provides safe, zero-copy and buffer-reusing APIs
 for hot paths and streaming protocols:
 
-- **Fixed-slice encoding**: `msgpack.encode_in(value, out_slice)` writes directly into a
-  caller-provided `local mut &[u8]` (such as a stack `[u8 x N]` array) with zero heap
-  allocations for built-in types, throwing `.truncated` if the buffer is too small.
+- **Fixed-slice encoding**: `msgpack.encode_in(value, out_slice)` and `encode_in_with` write
+  directly into a caller-provided `local mut &[u8]` (such as a stack `[u8 x N]` array) with
+  zero heap allocations for built-in types, throwing `.truncated` if the buffer is too small.
 - **Buffer reuse**: `msgpack.try_encode_buffer(value, buf)`, `Encoder.to_buffer(buf)` with
-  `view()` / `clear()`, and `Decoder.reset_with(bytes)` avoid repeated allocations across
-  frames.
+  `view()` / `reset()` / `clear()`, `Decoder.reset_with(bytes)`, `StreamEncoder.reset(writer)`,
+  and `StreamDecoder.reset(reader)` avoid repeated allocations across frames and connections.
 - **Zero-copy `Decoder` primitives**: `peek_tag()`, `peek_kind()`, `read_nil()`,
   `read_bool()`, `read_int()`, `read_uint()`, `read_f32()`, `read_f64()`,
   `read_str_view()` / `read_bin_view()` / `read_ext_view()` (returning `&[u8]` / `ExtView`
   directly into the source slice), `read_timestamp()`, `read_array_header()`,
   `read_map_header()`, `skip()`, and `raw_frame()`. All `Decoder` methods are transactional:
   on any wire, limit, or type error, `pos` is left unchanged.
+- **Multi-object typed streaming**: `decode_all_to[T]`, `decode_all_to_with[T]`, and
+  `Decoder.decode_all_to[T]()` decode concatenated streams directly into `Array[T]`.
 - **Zero-allocation validation**: `msgpack.validate(data, options)` and
-  `msgpack.validate_all(data, options)` validate wire framing, UTF-8, and limits without
-  allocating a `Value` tree.
+  `msgpack.validate_all(data, options)` validate wire framing, UTF-8 (with 8-byte ASCII
+  block scanning), and limits without allocating a `Value` tree.
 - **`io.Reader` / `io.Writer` streaming**: `StreamDecoder` (`next()`, `decode()`,
-  `next_to[T]()`, `decode_to[T]()`, `skip()`), `decode_from` / `decode_from_to[T]`, and
+  `next_to[T]()`, `decode_to[T]()`, `skip()`, `reset()`), buffered `StreamEncoder` (`encode()`,
+  `write_*()`, `flush()`, `reset()`), `decode_from` / `decode_from_to[T]`, and
   `encode_into` / `try_encode_into` (handling partial/short writes automatically).
 
 ```rust
@@ -133,13 +136,31 @@ Classes and structs support Valk field tags (both `$tag(...)` and backtick synta
 
 Built-in typed reflection supports primitives, nullables, signed & unsigned integer enums
 (including `u64` enums `> i64.$max`), `String`-backed enums, `String`, `Binary`, `ByteBuffer`
-(encoded/decoded as MessagePack `bin`), `Ext`, `Timestamp`, `valk.time.DateTime`,
-`valk.json.Value`, `Array`, `HashMap`, `FlatMap`, `HashSet`, `Deque`, structs, and classes.
+(encoded/decoded as MessagePack `bin`), `Ext`, `Timestamp` (with `now()`, `from_unix_ms/us/ns`,
+`unix_ms/us/ns()`, `to_iso8601()`, and ordering operators), `valk.time.DateTime`,
+`valk.json.Value`, `Array`, `HashMap`, `FlatMap`, `BTreeMap`, `HashSet`, `BTreeSet`, `Deque`,
+structs, and classes.
 
 User types can also customize serialization by implementing:
 
 - `to_msgpack() msgpack.Value` or `write_msgpack(out: ByteBuffer)` for encoding.
 - `static fn from_msgpack(value: msgpack.Value) SELF !msgpack.Error` for decoding.
+
+## `EncodeOptions` & JSON Interop
+
+Pass `EncodeOptions` to `encode_with`, `try_encode_with`, `encode_in_with`, `encode_into_with`,
+`try_encode_into_with`, `Encoder.new_with`, or `StreamEncoder.new`:
+
+- `struct_as_array`: encodes structs/classes as compact positional arrays `[field0, field1, ...]`
+  instead of maps (pair with `DecodeOptions { struct_as_array: true }` on decode).
+- `compact_floats`: encodes `f64` values as 5-byte `float 32` whenever lossless.
+- `sort_map_keys`: sorts map entries deterministically by key for canonical/reproducible bytes.
+- `max_depth`: maximum container nesting depth (default `128`).
+- Presets: `EncodeOptions.compact()` and `EncodeOptions.canonical()`.
+
+Convert directly between MessagePack and RFC 8259 JSON without intermediate DOM trees using
+`msgpack.to_json`, `msgpack.to_json_into`, `msgpack.from_json`, `msgpack.from_json_into`,
+and `Value.to_json` / `Value.from_json` / `Value.to_json_value`.
 
 ## Safety Limits & `DecodeOptions`
 
@@ -148,15 +169,19 @@ eager OOM on hostile length headers), `0xc1` rejection, trailing-byte detection,
 recursion depth limiting (`MAX_DEPTH = 128`).
 
 For untrusted inputs, pass `DecodeOptions` to `decode_with`, `decode_all_with`,
-`decode_to_with`, `validate`, `Decoder.new_with`, or `StreamDecoder.new`:
+`decode_to_with`, `decode_all_to_with`, `validate`, `to_json`, `Decoder.new_with`, or
+`StreamDecoder.new`:
 
 - `max_depth` (default `128`, clamped to `1024`)
 - `max_elements` (default `1_000_000`, `0` = unlimited)
+- `max_collection_size` (per-array / per-map item cap, default `0` = unlimited)
 - `max_string_bytes` (default `64 MiB`, `0` = unlimited)
 - `max_payload_bytes` (default `64 MiB`, `0` = unlimited)
 - `validate_utf8` (RFC 3629 UTF-8 validation for `str` values)
 - `reject_unknown_fields` (strict schema decoding for classes/structs)
 - `reject_duplicate_keys` (rejects duplicate map keys)
+- `struct_as_array` (decodes structs/classes from positional MessagePack arrays)
+- `strict_float32` (rejects lossy `float 64` / integer narrowing into `f32`)
 - Presets: `DecodeOptions.strict()` and `DecodeOptions.unlimited()`
 
 ## Errors
@@ -170,7 +195,7 @@ For untrusted inputs, pass `DecodeOptions` to `decode_with`, `decode_all_with`,
 - `trailing_data`: extra bytes remained after decoding or validating a single value.
 - `missing_field`: a required field on a target class or struct was absent.
 
-Streaming I/O functions (`StreamDecoder`, `decode_from`, `decode_from_to`, `try_encode_into`)
+Streaming I/O functions (`StreamDecoder`, `StreamEncoder`, `decode_from`, `decode_from_to`, `try_encode_into`, `to_json_into`, `from_json_into`)
 throw `msgpack.StreamError` wrapping either `.io(io.IoError)` or `.msgpack(msgpack.Error)`.
 
 ## Documentation

@@ -1,0 +1,592 @@
+use msgpack
+use valk.crypto
+use valk.json
+
+struct CompactInner {
+    a: i32
+    b: String
+}
+
+class CompactRecord {
+    id: u64 $tag(msgpack: "rec_id")
+    skipped: String ("secret-default") $tag(msgpack: "-")
+    empty_mid: int (0) $tag(omitempty)
+    score: f64
+    inner: CompactInner
+    opt_note: ?String (null) $tag(omitempty)
+    retries: u8 (5)
+}
+
+class MultiItem {
+    id: u32
+    label: String
+}
+
+test "EncodeOptions & DecodeOptions: struct_as_array compact encoding/decoding" {
+    let rec = CompactRecord {
+        id: 101
+        skipped: "must-not-encode"
+        empty_mid: 0
+        score: 2.5
+        inner: CompactInner { a: -7, b: "ok" }
+        opt_note: null
+        retries: 9
+    }
+
+    let enc_opts = msgpack.EncodeOptions.compact()
+    let dec_opts = msgpack.DecodeOptions { struct_as_array: true }
+
+    // Wire encoding is an array of 6 non-skipped fields (nested CompactInner is also an array of 2)
+    let wire = msgpack.encode_with(rec, enc_opts)
+    let dyn = msgpack.decode(wire) ! panic(E.message)
+    assert(dyn.is_array && dyn.length == 6)
+    assert(dyn[0].uint == 101)
+    assert(dyn[1].int == 0) // omitempty mid-field preserved in array mode!
+    assert(dyn[2].is_float32 && dyn[2].float32 == 2.5) // compact_floats encoded 2.5 as f32!
+    assert(dyn[3].is_array && dyn[3].length == 2 && dyn[3][0].int == -7 && dyn[3][1].str == "ok")
+    assert(dyn[4].is_nil)
+    assert(dyn[5].uint == 9)
+
+    // Wire size is significantly smaller than map-encoded form
+    let map_wire = msgpack.encode(rec)
+    assert(wire.bytes < map_wire.bytes)
+
+    // try_encode_with, encode_in_with, encode_into_with, try_encode_into_with, and from_with all agree
+    let tried = msgpack.try_encode_with(rec, enc_opts) ! panic(E.message)
+    assert(tried == wire)
+
+    let stack_buf: [u8 x 128] = { 0... }
+    let n_in = msgpack.encode_in_with(rec, &stack_buf, enc_opts) ! panic(E.message)
+    let sv: local &[u8] = &stack_buf
+    assert(n_in == wire.bytes && sv.view(0, n_in).equals(wire))
+
+    let bb = ByteBuffer.new(32)
+    let n_into = msgpack.encode_into_with(rec, bb, enc_opts) ! panic("io error")
+    assert(n_into == wire.bytes && bb.to_string() == wire)
+
+    let cw = ChunkedWriter { max_per_write: 3 }
+    let n_try_into = msgpack.try_encode_into_with(rec, cw, enc_opts) ! panic(E.message)
+    assert(n_try_into == wire.bytes && cw.buf.to_string() == wire)
+
+    let dyn_from = msgpack.from_with(rec, enc_opts)
+    assert(dyn_from == dyn)
+
+    // Direct wire decode_to_with and Value.to_type_with both round-trip cleanly
+    let back1 = msgpack.decode_to_with[CompactRecord](wire, dec_opts) ! panic(E.message)
+    assert(back1.id == 101 && back1.skipped == "secret-default" && back1.empty_mid == 0)
+    assert(back1.score == 2.5 && back1.inner.a == -7 && back1.inner.b == "ok")
+    assert(!isset(back1.opt_note) && back1.retries == 9)
+
+    let back2 = dyn.to_type_with[CompactRecord](dec_opts) ! panic(E.message)
+    assert(back2.id == 101 && back2.skipped == "secret-default" && back2.inner.b == "ok" && back2.retries == 9)
+
+    // Shorter array with missing trailing defaulted/nullable fields succeeds (schema evolution)
+    let short_arr = msgpack.Value.from_array(Array[msgpack.Value]{
+        msgpack.Value.from_uint(77)
+        msgpack.Value.from_int(3)
+        msgpack.Value.from_f64(1.25)
+        msgpack.Value.from_array(Array[msgpack.Value]{ msgpack.Value.from_int(1), msgpack.Value.from_str("hi") })
+    })
+    let short_wire = short_arr.encode()
+    let short_back = msgpack.decode_to_with[CompactRecord](short_wire, dec_opts) ! panic(E.message)
+    assert(short_back.id == 77 && short_back.empty_mid == 3 && short_back.retries == 5 && !isset(short_back.opt_note))
+    let short_back_val = short_arr.to_type_with[CompactRecord](dec_opts) ! panic(E.message)
+    assert(short_back_val.id == 77 && short_back_val.retries == 5)
+
+    // Shorter array missing a required field throws .missing_field
+    let too_short = msgpack.encode(Array[int]{ 1, 2 })
+    let missing_wire = false
+    msgpack.decode_to_with[CompactRecord](too_short, dec_opts) ! {
+        assert(is_missing_field(E))
+        missing_wire = true
+    }
+    assert(missing_wire)
+    let missing_val = false
+    (msgpack.decode(too_short) ! panic(E.message)).to_type_with[CompactRecord](dec_opts) ! {
+        assert(is_missing_field(E))
+        missing_val = true
+    }
+    assert(missing_val)
+
+    // Extra trailing elements are skipped by default, rejected when reject_unknown_fields = true
+    let long_arr = msgpack.Value.from_array(Array[msgpack.Value]{
+        msgpack.Value.from_uint(5)
+        msgpack.Value.from_int(0)
+        msgpack.Value.from_f64(0.5)
+        msgpack.Value.from_array(Array[msgpack.Value]{ msgpack.Value.from_int(2), msgpack.Value.from_str("z") })
+        msgpack.Value.from_str("note")
+        msgpack.Value.from_uint(1)
+        msgpack.Value.from_str("extra-ignored")
+    })
+    let long_wire = long_arr.encode()
+    let long_ok = msgpack.decode_to_with[CompactRecord](long_wire, dec_opts) ! panic(E.message)
+    assert(long_ok.id == 5 && isset(long_ok.opt_note) && long_ok.opt_note == "note" && long_ok.retries == 1)
+
+    let strict_arr_opts = msgpack.DecodeOptions { struct_as_array: true, reject_unknown_fields: true }
+    let extra_wire_err = false
+    msgpack.decode_to_with[CompactRecord](long_wire, strict_arr_opts) ! {
+        assert(is_type_mismatch(E))
+        extra_wire_err = true
+    }
+    assert(extra_wire_err)
+    let extra_val_err = false
+    long_arr.to_type_with[CompactRecord](strict_arr_opts) ! {
+        assert(is_type_mismatch(E))
+        extra_val_err = true
+    }
+    assert(extra_val_err)
+}
+
+test "EncodeOptions: compact_floats and DecodeOptions: strict_float32" {
+    let opts = msgpack.EncodeOptions { compact_floats: true }
+
+    // Lossless f64 values shrink to 5-byte float 32 (0xca)
+    let f_exact: f64 = 1.5
+    let w_exact = msgpack.encode_with(f_exact, opts)
+    assert(w_exact.bytes == 5 && w_exact[0] == 0xca)
+    assert((msgpack.decode_to[f64](w_exact) ! panic(E.message)) == 1.5)
+
+    // -0.0 preserves sign bit as float 32 (ca 80000000)
+    let f_neg_zero: f64 = -0.0
+    let w_nz = msgpack.encode_with(f_neg_zero, opts)
+    assert(to_hex(w_nz) == "ca80000000")
+
+    // Non-lossless f64 (0.1) stays 9-byte float 64 (0xcb)
+    let f_lossy: f64 = 0.1
+    let w_lossy = msgpack.encode_with(f_lossy, opts)
+    assert(w_lossy.bytes == 9 && w_lossy[0] == 0xcb)
+
+    // Value.encode_with respects compact_floats
+    let v_f64 = msgpack.Value.from_f64(0.25)
+    assert(v_f64.encode().bytes == 9)
+    assert(v_f64.encode_with(opts).bytes == 5)
+
+    // Encoder.write_f64_compact
+    let enc = msgpack.Encoder.new()
+    enc.write_f64_compact(2.0)
+    enc.write_f64_compact(3.141592653589793)
+    let dec = msgpack.Decoder.new(enc.into_string())
+    assert((dec.peek_tag() ! panic(E.message)) == 0xca)
+    assert((dec.read_f32() ! panic(E.message)) == 2.0)
+    assert((dec.peek_tag() ! panic(E.message)) == 0xcb)
+    assert((dec.read_f64() ! panic(E.message)) == 3.141592653589793)
+
+    // DecodeOptions.strict_float32
+    let strict32 = msgpack.DecodeOptions { strict_float32: true }
+    // Exact f64 (1.5) -> f32 succeeds in strict mode
+    let ok_f32 = msgpack.decode_to_with[f32](msgpack.encode(f_exact), strict32) ! panic(E.message)
+    assert(ok_f32 == 1.5)
+
+    // Lossy f64 (0.1) -> f32 succeeds in default mode, fails in strict_float32 mode
+    let _ = msgpack.decode_to[f32](w_lossy) ! panic(E.message)
+    let strict_err = false
+    msgpack.decode_to_with[f32](w_lossy, strict32) ! {
+        assert(is_type_mismatch(E))
+        strict_err = true
+    }
+    assert(strict_err)
+
+    // Value.to_type_with[f32] enforces strict_float32
+    let v_lossy = msgpack.Value.from_f64(0.1)
+    let val_strict_err = false
+    v_lossy.to_type_with[f32](strict32) ! {
+        assert(is_type_mismatch(E))
+        val_strict_err = true
+    }
+    assert(val_strict_err)
+
+    // Decoder.read_f32 with strict_float32
+    let d32 = msgpack.Decoder.new_with(w_lossy, strict32)
+    let dec_strict_err = false
+    d32.read_f32() ! {
+        assert(is_type_mismatch(E))
+        dec_strict_err = true
+    }
+    assert(dec_strict_err && d32.pos == 0)
+
+    // Exact integer (16777216 = 2^24) succeeds, non-exact integer (16777217) rejected in strict_float32
+    assert((msgpack.decode_to_with[f32](msgpack.encode(16777216), strict32) ! panic(E.message)) == 16777216.0)
+    let int_lossy_err = false
+    msgpack.decode_to_with[f32](msgpack.encode(16777217), strict32) ! {
+        assert(is_type_mismatch(E))
+        int_lossy_err = true
+    }
+    assert(int_lossy_err)
+}
+
+test "EncodeOptions.canonical(): deterministic sorted map keys" {
+    let canon = msgpack.EncodeOptions.canonical()
+
+    // Unsorted Value map sorts keys deterministically
+    let v1 = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_str("zebra"), msgpack.Value.from_int(3))
+        msgpack.MapEntry.new(msgpack.Value.from_str("apple"), msgpack.Value.from_int(1))
+        msgpack.MapEntry.new(msgpack.Value.from_str("mango"), msgpack.Value.from_int(2))
+    })
+    let v2 = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_str("apple"), msgpack.Value.from_int(1))
+        msgpack.MapEntry.new(msgpack.Value.from_str("mango"), msgpack.Value.from_int(2))
+        msgpack.MapEntry.new(msgpack.Value.from_str("zebra"), msgpack.Value.from_int(3))
+    })
+    let b1 = msgpack.encode_with(v1, canon)
+    let b2 = msgpack.encode_with(v2, canon)
+    assert(b1 == b2)
+    let dec_v = msgpack.decode(b1) ! panic(E.message)
+    assert(dec_v.entries[0].key.str == "apple")
+    assert(dec_v.entries[1].key.str == "mango")
+    assert(dec_v.entries[2].key.str == "zebra")
+
+    // HashMap[String, int] and HashMap[int, String] sort deterministically across insertion orders
+    let hm1 = HashMap[String, int]{ "c" => 3, "a" => 1, "b" => 2 }
+    let hm2 = HashMap[String, int]{ "b" => 2, "c" => 3, "a" => 1 }
+    assert(msgpack.encode_with(hm1, canon) == msgpack.encode_with(hm2, canon))
+    let dhm = msgpack.decode(msgpack.encode_with(hm1, canon)) ! panic(E.message)
+    assert(dhm.entries[0].key.str == "a" && dhm.entries[1].key.str == "b" && dhm.entries[2].key.str == "c")
+
+    let im1 = HashMap[int, String]{ 100 => "c", -5 => "a", 0 => "b" }
+    let im2 = HashMap[int, String]{ 0 => "b", 100 => "c", -5 => "a" }
+    assert(msgpack.try_encode_with(im1, canon) ! panic(E.message) == msgpack.try_encode_with(im2, canon) ! panic(E.message))
+    let dim = msgpack.decode(msgpack.encode_with(im1, canon)) ! panic(E.message)
+    assert(dim.entries[0].key.int == -5 && dim.entries[1].key.int == 0 && dim.entries[2].key.int == 100)
+
+    // FlatMap sorts deterministically
+    let fm = FlatMap[String, int]{ "z" => 9, "a" => 1, "m" => 5 }
+    let dfm = msgpack.decode(msgpack.encode_with(fm, canon)) ! panic(E.message)
+    assert(dfm.entries[0].key.str == "a" && dfm.entries[1].key.str == "m" && dfm.entries[2].key.str == "z")
+}
+
+test "StreamEncoder (buffered io.Writer) and StreamDecoder.reset()" {
+    let cw = ChunkedWriter { max_per_write: 5 }
+    let se = msgpack.StreamEncoder.new(cw, msgpack.EncodeOptions {}, 16)
+
+    // Small writes stay buffered until threshold (16 bytes)
+    se.write_int(42) ! panic(E.message)
+    assert(se.buffered_bytes == 1 && se.bytes_written == 1 && cw.buf.length == 0)
+
+    se.encode(MultiItem { id: 1, label: "first-item-long-enough" }) ! panic(E.message)
+    // Auto-flushed because > 16 bytes
+    assert(cw.buf.length > 0 && se.buffered_bytes == 0)
+
+    se.write_str("tail") ! panic(E.message)
+    assert(se.buffered_bytes == 5)
+    se.flush() ! panic("flush failed")
+    assert(se.buffered_bytes == 0 && se.bytes_written == cw.buf.length)
+
+    // Decode back via StreamDecoder
+    let raw1 = cw.buf.to_string()
+    let sd = msgpack.StreamDecoder.new(ChunkedReader { data: raw1, max_per_read: 3 })
+    assert((sd.decode_to[int]() ! panic(E.message)) == 42)
+    let item = sd.decode_to[MultiItem]() ! panic(E.message)
+    assert(item.id == 1 && item.label == "first-item-long-enough")
+    assert((sd.decode_to[String]() ! panic(E.message)) == "tail")
+    assert(!isset(sd.next() ! panic(E.message)))
+    assert(sd.bytes_consumed == raw1.bytes)
+
+    // Reset StreamEncoder and StreamDecoder onto brand-new targets (buffer reuse!)
+    let bb2 = ByteBuffer.new(32)
+    se.reset(bb2)
+    assert(se.bytes_written == 0 && se.buffered_bytes == 0)
+    se.write_array_header(2) ! panic(E.message)
+    se.write_bool(true) ! panic(E.message)
+    se.write_nil() ! panic(E.message)
+    se.flush() ! panic("flush failed")
+
+    sd.reset(ByteReader.new(bb2.to_string()))
+    assert(sd.bytes_consumed == 0)
+    let v2 = sd.decode() ! panic(E.message)
+    assert(v2.is_array && v2.length == 2 && v2[0].bool == true && v2[1].is_nil)
+    assert(sd.bytes_consumed == bb2.length)
+
+    // StreamEncoder rolls back buffered bytes on encoding error (cycle)
+    let cyc = Array[msgpack.Value]{}
+    let cyc_v = msgpack.Value.from_array(cyc)
+    cyc.append(cyc_v)
+    let bb3 = ByteBuffer.new(32)
+    se.reset(bb3)
+    se.write_int(7) ! panic(E.message)
+    let got_cyc = false
+    se.encode(cyc_v) ! {
+        assert(E.is_msgpack)
+        got_cyc = true
+    }
+    assert(got_cyc && se.buffered_bytes == 1)
+    se.flush() ! panic("flush failed")
+    assert(to_hex(bb3.to_string()) == "07")
+}
+
+test "decode_all_to, decode_all_to_with, Decoder.decode_all_to, and Encoder.reset" {
+    let enc = msgpack.Encoder.new_with(msgpack.EncodeOptions.compact())
+    enc.encode(MultiItem { id: 1, label: "one" })
+    enc.encode(MultiItem { id: 2, label: "two" })
+    enc.encode(MultiItem { id: 3, label: "three" })
+    let compact_stream = enc.to_string()
+
+    let dec_opts = msgpack.DecodeOptions { struct_as_array: true }
+    let items = msgpack.decode_all_to_with[MultiItem](compact_stream, dec_opts) ! panic(E.message)
+    assert(items.length == 3)
+    assert(items[0].id == 1 && items[0].label == "one")
+    assert(items[2].id == 3 && items[2].label == "three")
+
+    // Reuse encoder with reset() and default map mode
+    enc.reset()
+    enc.options = msgpack.EncodeOptions {}
+    assert(enc.length == 0)
+    enc.encode(MultiItem { id: 10, label: "ten" })
+    enc.encode(MultiItem { id: 20, label: "twenty" })
+    let map_stream = enc.into_string()
+
+    let items2 = msgpack.decode_all_to[MultiItem](map_stream) ! panic(E.message)
+    assert(items2.length == 2 && items2[0].id == 10 && items2[1].label == "twenty")
+
+    let dec = msgpack.Decoder.new(map_stream)
+    let items3 = dec.decode_all_to[MultiItem]() ! panic(E.message)
+    assert(items3.length == 2 && dec.is_eof)
+
+    // Empty input returns empty array
+    let empty = msgpack.decode_all_to[MultiItem]("") ! panic(E.message)
+    assert(empty.length == 0)
+}
+
+test "DecodeOptions.max_collection_size and StreamDecoder fixext payload limit consistency" {
+    let arr5 = msgpack.encode(Array[int]{ 1, 2, 3, 4, 5 })
+    let lim4 = msgpack.DecodeOptions { max_collection_size: 4 }
+    let lim5 = msgpack.DecodeOptions { max_collection_size: 5 }
+
+    // Exactly at limit succeeds
+    assert((msgpack.decode_with(arr5, lim5) ! panic(E.message)).length == 5)
+    assert((msgpack.decode_to_with[Array[int]](arr5, lim5) ! panic(E.message)).length == 5)
+    msgpack.validate(arr5, lim5) ! panic(E.message)
+
+    // Above limit rejected in decode_with, decode_to_with, validate, Decoder, StreamDecoder, to_json
+    let e1 = false
+    msgpack.decode_with(arr5, lim4) ! { assert(is_invalid_format(E)); e1 = true }
+    assert(e1)
+    let e2 = false
+    msgpack.decode_to_with[Array[int]](arr5, lim4) ! { assert(is_invalid_format(E)); e2 = true }
+    assert(e2)
+    let e3 = false
+    msgpack.validate(arr5, lim4) ! { assert(is_invalid_format(E)); e3 = true }
+    assert(e3)
+    let d = msgpack.Decoder.new_with(arr5, lim4)
+    let e4 = false
+    d.read_array_header() ! { assert(is_invalid_format(E)); e4 = true }
+    assert(e4 && d.pos == 0)
+    let sd = msgpack.StreamDecoder.new(ByteReader.new(arr5), lim4)
+    let e5 = false
+    sd.decode() ! { assert(E.is_msgpack); e5 = true }
+    assert(e5)
+    let sd_skip = msgpack.StreamDecoder.new(ByteReader.new(arr5), lim4)
+    let e6 = false
+    sd_skip.skip() ! { assert(E.is_msgpack); e6 = true }
+    assert(e6)
+    let e7 = false
+    msgpack.to_json(arr5, lim4) ! { assert(is_invalid_format(E)); e7 = true }
+    assert(e7)
+
+    // StreamDecoder enforces max_payload_bytes on fixext 8 in skip() and decode_to()
+    let fixext8 = msgpack.encode(msgpack.Ext.new(1, from_hex("0102030405060708")))
+    let pay4 = msgpack.DecodeOptions { max_payload_bytes: 4 }
+    let sd_fe1 = msgpack.StreamDecoder.new(ByteReader.new(fixext8), pay4)
+    let fe_skip_err = false
+    sd_fe1.skip() ! { assert(E.is_msgpack); fe_skip_err = true }
+    assert(fe_skip_err)
+    let sd_fe2 = msgpack.StreamDecoder.new(ByteReader.new(fixext8), pay4)
+    let fe_typed_err = false
+    sd_fe2.decode_to[msgpack.Ext]() ! { assert(E.is_msgpack); fe_typed_err = true }
+    assert(fe_typed_err)
+}
+
+test "BTreeMap and BTreeSet typed reflection" {
+    let bm = BTreeMap[String, int]{ "c" => 3, "a" => 1, "b" => 2 }
+    let wire_bm = msgpack.encode(bm)
+    // BTreeMap naturally encodes in ascending key order
+    let dyn_bm = msgpack.decode(wire_bm) ! panic(E.message)
+    assert(dyn_bm.is_map && dyn_bm.length == 3)
+    assert(dyn_bm.entries[0].key.str == "a" && dyn_bm.entries[1].key.str == "b" && dyn_bm.entries[2].key.str == "c")
+
+    let back_bm = msgpack.decode_to[BTreeMap[String, int]](wire_bm) ! panic(E.message)
+    assert(back_bm.length == 3 && (back_bm.get("a") ! 0) == 1 && (back_bm.get("c") ! 0) == 3)
+    let back_bm2 = dyn_bm.to_type[BTreeMap[String, int]]() ! panic(E.message)
+    assert(back_bm2.length == 3 && (back_bm2.get("b") ! 0) == 2)
+
+    let bs = BTreeSet[int]{}
+    bs.add(30)
+    bs.add(10)
+    bs.add(20)
+    let wire_bs = msgpack.encode(bs)
+    let dyn_bs = msgpack.decode(wire_bs) ! panic(E.message)
+    assert(dyn_bs.is_array && dyn_bs.length == 3)
+    assert(dyn_bs[0].int == 10 && dyn_bs[1].int == 20 && dyn_bs[2].int == 30)
+
+    let back_bs = msgpack.decode_to[BTreeSet[int]](wire_bs) ! panic(E.message)
+    assert(back_bs.length == 3 && back_bs.has(10) && back_bs.has(20) && back_bs.has(30))
+    let back_bs2 = dyn_bs.to_type[BTreeSet[int]]() ! panic(E.message)
+    assert(back_bs2.length == 3 && back_bs2.has(20))
+
+    // encode_in works with BTreeMap and BTreeSet
+    let sbuf: [u8 x 128] = { 0... }
+    let n = msgpack.encode_in(bm, &sbuf) ! panic(E.message)
+    let sv: local &[u8] = &sbuf
+    assert(sv.view(0, n).equals(wire_bm))
+}
+
+test "Timestamp helpers: now, unix_ms/us/ns, compare, ordering, to_iso8601, to_string" {
+    let now = msgpack.Timestamp.now()
+    assert(now.seconds > 1_700_000_000 && now.nanoseconds <= 999_999_999)
+
+    // Post-1970 and pre-1970 sub-second round-trips
+    let t_ms = msgpack.Timestamp.from_unix_ms(-1)
+    assert(t_ms.seconds == -1 && t_ms.nanoseconds == 999_000_000)
+    assert((t_ms.unix_ms() ! panic(E.message)) == -1)
+
+    let t_us = msgpack.Timestamp.from_unix_us(-1)
+    assert(t_us.seconds == -1 && t_us.nanoseconds == 999_999_000)
+    assert((t_us.unix_us() ! panic(E.message)) == -1)
+
+    let t_ns = msgpack.Timestamp.from_unix_ns(-1)
+    assert(t_ns.seconds == -1 && t_ns.nanoseconds == 999_999_999)
+    assert((t_ns.unix_ns() ! panic(E.message)) == -1)
+
+    // Exact i64.$min nanosecond round-trip
+    let t_min_ns = msgpack.Timestamp.from_unix_ns(i64.$min)
+    assert((t_min_ns.unix_ns() ! panic(E.message)) == i64.$min)
+
+    // Overflow checks on unix_ns
+    let t_far = msgpack.Timestamp.new(10_000_000_000, 0) ! panic(E.message)
+    let ns_over = false
+    t_far.unix_ns() ! { assert(is_type_mismatch(E)); ns_over = true }
+    assert(ns_over)
+
+    // Ordering & compare
+    let t1 = msgpack.Timestamp.new(100, 10) ! panic(E.message)
+    let t2 = msgpack.Timestamp.new(100, 20) ! panic(E.message)
+    let t3 = msgpack.Timestamp.new(101, 0) ! panic(E.message)
+    assert(t1 < t2 && t2 < t3 && t3 > t1)
+    assert(t1.compare(t2) == -1 && t2.compare(t2) == 0 && t3.compare(t1) == 1)
+
+    // ISO-8601 with nanosecond precision
+    let t_iso0 = msgpack.Timestamp.new(1577836800, 0) ! panic(E.message)
+    assert((t_iso0.to_iso8601() ! panic(E.message)) == "2020-01-01T00:00:00Z")
+    assert(t_iso0.to_string() == "2020-01-01T00:00:00Z")
+
+    let t_iso_ns = msgpack.Timestamp.new(1577836800, 123_456_789) ! panic(E.message)
+    assert((t_iso_ns.to_iso8601() ! panic(E.message)) == "2020-01-01T00:00:00.123456789Z")
+
+    // Out-of-DateTime-range fallback for to_string()
+    let t_huge = msgpack.Timestamp.new(i64.$max, 42) ! panic(E.message)
+    assert(t_huge.to_string().starts_with("timestamp("))
+}
+
+test "JSON conversion: to_json, to_json_into, from_json, from_json_into, and Value JSON methods" {
+    // from_json -> MessagePack -> to_json round-trip
+    let src_json = "{\"active\":true,\"count\":-42,\"msg\":\"hi\\n\\\"valk\\\"\\t\\\\\",\"nested\":[null,1.5,0]}"
+    let mp = msgpack.from_json(src_json, msgpack.EncodeOptions.canonical()) ! panic(E.message)
+    let back_json = msgpack.to_json(mp) ! panic(E.message)
+    assert(back_json == src_json)
+
+    // from_json_into and to_json_into with ByteBuffer and generic io.Writer
+    let mp_buf = ByteBuffer.new(64)
+    let n_mp = msgpack.from_json_into(src_json, mp_buf, msgpack.EncodeOptions.canonical()) ! panic(E.message)
+    assert(n_mp == mp.bytes && mp_buf.to_string() == mp)
+
+    let cw = ChunkedWriter { max_per_write: 7 }
+    let n_js = msgpack.to_json_into(mp, cw) ! panic(E.message)
+    assert(n_js == src_json.bytes && cw.buf.to_string() == src_json)
+
+    // Special MessagePack types in to_json: u64 > i64.$max, bin (base64), Timestamp (ISO-8601), Ext, scalar int map keys
+    let ts = msgpack.Timestamp.new(1577836800, 500_000_000) ! panic(E.message)
+    let complex = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_str("big"), msgpack.Value.from_uint(u64.$max))
+        msgpack.MapEntry.new(msgpack.Value.from_str("bin"), msgpack.Value.from_bin("abc"))
+        msgpack.MapEntry.new(msgpack.Value.from_str("ts"), msgpack.Value.from_timestamp(ts))
+        msgpack.MapEntry.new(msgpack.Value.from_str("ext"), msgpack.Value.from_ext(7, "xy"))
+        msgpack.MapEntry.new(msgpack.Value.from_int(1), msgpack.Value.from_str("intkey"))
+    })
+    let c_wire = complex.encode()
+    let c_json_wire = msgpack.to_json(c_wire) ! panic(E.message)
+    let c_json_val = complex.to_json() ! panic(E.message)
+    assert(c_json_wire == c_json_val)
+    let parsed = json.decode(c_json_wire) ! panic("invalid generated json")
+    assert(parsed["bin"].string == crypto.base64_encode("abc"))
+    assert(parsed["ts"].string == "2020-01-01T00:00:00.500000000Z")
+    assert(parsed["ext"]["$ext"]["type"].int == 7)
+    assert(parsed["ext"]["$ext"]["data"].string == crypto.base64_encode("xy"))
+    assert(parsed["1"].string == "intkey")
+    // Full 64-bit unsigned integer emitted verbatim in JSON text
+    assert(c_json_wire.contains("18446744073709551615"))
+
+    // Value.from_json & Value.to_json_value & Value.has_key / remove_key / encode_in
+    let v_from_j = msgpack.Value.from_json("{\"k\":[1,true,null]}") ! panic(E.message)
+    assert(v_from_j["k"][0].int == 1 && v_from_j["k"][1].bool == true && v_from_j["k"][2].is_nil)
+    let jv = v_from_j.to_json_value()
+    assert(jv["k"][0].int == 1)
+
+    assert(complex.has_key(msgpack.Value.from_int(1)))
+    assert(complex.remove_key(msgpack.Value.from_int(1)))
+    assert(!complex.has_key(msgpack.Value.from_int(1)))
+
+    let out_slice: [u8 x 128] = { 0... }
+    let n_v = v_from_j.encode_in(&out_slice) ! panic(E.message)
+    assert(n_v == v_from_j.encode().bytes)
+
+    // Non-finite float rejected in to_json
+    let nan_wire = from_hex("cb7ff8000000000000")
+    let nan_err = false
+    msgpack.to_json(nan_wire) ! { assert(is_invalid_format(E)); nan_err = true }
+    assert(nan_err)
+
+    // Compound map key rejected in to_json
+    let bad_map = msgpack.Value.from_entries(Array[msgpack.MapEntry]{
+        msgpack.MapEntry.new(msgpack.Value.from_array(), msgpack.Value.from_int(1))
+    })
+    let key_err = false
+    msgpack.to_json(bad_map.encode()) ! { assert(is_type_mismatch(E)); key_err = true }
+    assert(key_err)
+
+    // Invalid JSON rejected by from_json
+    let bad_json = false
+    msgpack.from_json("{invalid") ! { assert(is_invalid_format(E)); bad_json = true }
+    assert(bad_json)
+}
+
+test "UTF-8 8-byte block-boundary validation" {
+    let opts = msgpack.DecodeOptions { validate_utf8: true }
+
+    // Test every length 0..35 with pure ASCII, valid multibyte, and invalid byte at every offset
+    let len: uint = 0
+    while len <= 35 {
+        let ascii = repeat_byte('A', len)
+        msgpack.validate(msgpack.encode(ascii), opts) ! panic(E.message)
+
+        // Place an invalid 0xff byte at every offset 0..len-1 (crosses 8/16/24/32 block boundaries)
+        let pos: uint = 0
+        while pos < len {
+            let buf = ByteBuffer.new(len)
+            if pos > 0 : buf.fill('a', pos)
+            buf.write_byte(0xff)
+            if pos + 1 < len : buf.fill('b', len - pos - 1)
+            let wire = msgpack.encode(buf.into_string())
+            let rejected = false
+            msgpack.validate(wire, opts) ! {
+                assert(is_invalid_format(E))
+                rejected = true
+            }
+            assert(rejected)
+            pos++
+        }
+
+        // Place a valid 3-byte UTF-8 char ("€" = E2 82 AC) at every offset where it fits
+        if len >= 3 {
+            let mpos: uint = 0
+            while mpos + 3 <= len {
+                let buf = ByteBuffer.new(len)
+                if mpos > 0 : buf.fill('x', mpos)
+                buf.write("€")
+                if mpos + 3 < len : buf.fill('y', len - mpos - 3)
+                msgpack.validate(msgpack.encode(buf.into_string()), opts) ! panic(E.message)
+                mpos++
+            }
+        }
+        len++
+    }
+}

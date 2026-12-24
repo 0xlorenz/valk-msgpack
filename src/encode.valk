@@ -11,10 +11,19 @@ use valk.mem
 /// Replaces cyclic references or values exceeding `MAX_DEPTH` with `nil`. Use `try_encode()`
 /// if you want errors instead of silent `nil` substitution.
 + fn encode[T](value: T) String {
+    return encode_with(value, EncodeOptions {})
+}
+
+/// Encodes `value` into MessagePack bytes using `options` (such as `struct_as_array`,
+/// `compact_floats`, `sort_map_keys`, and `max_depth`).
+///
+/// Replaces cyclic references or values exceeding `options.max_depth` with `nil`.
++ fn encode_with[T](value: T, options: EncodeOptions) String {
     let buf = ByteBuffer.new(128)
+    let lim = clamp_depth(options.max_depth)
     let stack: [uint x MAX_DEPTH] = { 0... }
     let s: local mut &[uint] = &stack
-    write_typed(value, buf, 0, s, 0)
+    write_typed(value, buf, 0, lim, s, 0, options)
     return buf.into_string()
 }
 
@@ -24,12 +33,17 @@ use valk.mem
 /// `max_depth`, and `.invalid_format` on invalid `Timestamp` nanoseconds or payloads exceeding
 /// the 4 GiB MessagePack wire limit.
 + fn try_encode(value: $T, max_depth: uint (MAX_DEPTH)) String !Error {
+    return try_encode_with(value, EncodeOptions { max_depth: max_depth }) !>
+}
+
+/// Fallibly encodes `value` into MessagePack bytes using `options`.
++ fn try_encode_with(value: $T, options: EncodeOptions) String !Error {
     let buf = ByteBuffer.new(128)
-    let lim = clamp_depth(max_depth)
+    let lim = clamp_depth(options.max_depth)
     let stack: [uint x MAX_DEPTH] = { 0... }
     let s: local mut &[uint] = &stack
     let overflow: ?Array[uint] = null
-    try_write_typed(value, buf, 0, lim, s, &overflow, 0) !>
+    try_write_typed(value, buf, 0, lim, s, &overflow, 0, options) !>
     return buf.into_string()
 }
 
@@ -39,12 +53,18 @@ use valk.mem
 /// Throws `.truncated` if `out` is too small, `.depth_limit` on cycles or nesting deeper than
 /// `max_depth`, and `.invalid_format` on invalid `Timestamp` nanoseconds or oversized lengths.
 + fn encode_in(value: $T, out: local mut &[u8], max_depth: uint (MAX_DEPTH)) uint !Error {
+    return encode_in_with(value, out, EncodeOptions { max_depth: max_depth }) !>
+}
+
+/// Encodes `value` directly into the caller-provided mutable byte slice `out` using `options`,
+/// returning the number of bytes written.
++ fn encode_in_with(value: $T, out: local mut &[u8], options: EncodeOptions) uint !Error {
     let pos: uint = 0
-    let lim = clamp_depth(max_depth)
+    let lim = clamp_depth(options.max_depth)
     let stack: [uint x MAX_DEPTH] = { 0... }
     let s: local mut &[uint] = &stack
     let overflow: ?Array[uint] = null
-    write_typed_in(value, out, &pos, 0, lim, s, &overflow, 0) !>
+    write_typed_in(value, out, &pos, 0, lim, s, &overflow, 0, options) !>
     return pos
 }
 
@@ -53,19 +73,26 @@ use valk.mem
 /// When `out` is a `ByteBuffer`, bytes are appended directly without an extra copy.
 /// For generic `io.Writer` targets, retries short writes until all bytes are written.
 + fn encode_into[T](value: T, out: io.Writer) uint !io.IoError {
+    return encode_into_with(value, out, EncodeOptions {}) !>
+}
+
+/// Encodes `value` into MessagePack bytes using `options` and writes them to `out`,
+/// returning the byte count written.
++ fn encode_into_with[T](value: T, out: io.Writer, options: EncodeOptions) uint !io.IoError {
+    let lim = clamp_depth(options.max_depth)
     match out {
         ByteBuffer as buf => {
             let before = buf.length
             let stack: [uint x MAX_DEPTH] = { 0... }
             let s: local mut &[uint] = &stack
-            write_typed(value, buf, 0, s, 0)
+            write_typed(value, buf, 0, lim, s, 0, options)
             return buf.length - before
         }
         default => {
             let buf = ByteBuffer.new(128)
             let stack: [uint x MAX_DEPTH] = { 0... }
             let s: local mut &[uint] = &stack
-            write_typed(value, buf, 0, s, 0)
+            write_typed(value, buf, 0, lim, s, 0, options)
             io.write_all(out, buf) !>
             return buf.length
         }
@@ -76,12 +103,19 @@ use valk.mem
 ///
 /// If encoding fails, `out` is truncated back to its original length before returning the error.
 + fn try_encode_buffer(value: $T, out: ByteBuffer, max_depth: uint (MAX_DEPTH)) uint !Error {
+    return try_encode_buffer_with(value, out, EncodeOptions { max_depth: max_depth }) !>
+}
+
+/// Fallibly encodes `value` using `options` and appends the bytes to `out`, returning the byte count written.
+///
+/// If encoding fails, `out` is truncated back to its original length before returning the error.
++ fn try_encode_buffer_with(value: $T, out: ByteBuffer, options: EncodeOptions) uint !Error {
     let before = out.length
-    let lim = clamp_depth(max_depth)
+    let lim = clamp_depth(options.max_depth)
     let stack: [uint x MAX_DEPTH] = { 0... }
     let s: local mut &[uint] = &stack
     let overflow: ?Array[uint] = null
-    try_write_typed(value, out, 0, lim, s, &overflow, 0) ! {
+    try_write_typed(value, out, 0, lim, s, &overflow, 0, options) ! {
         out.truncate(before)
         throw E
     }
@@ -93,13 +127,18 @@ use valk.mem
 /// Retries short writes on generic `io.Writer` targets and rolls back `ByteBuffer` targets on
 /// encoding error.
 + fn try_encode_into(value: $T, out: io.Writer, max_depth: uint (MAX_DEPTH)) uint !StreamError {
+    return try_encode_into_with(value, out, EncodeOptions { max_depth: max_depth }) !>
+}
+
+/// Fallibly encodes `value` using `options` and writes all bytes to `out`, returning the byte count written.
++ fn try_encode_into_with(value: $T, out: io.Writer, options: EncodeOptions) uint !StreamError {
     match out {
         ByteBuffer as buf => {
-            return try_encode_buffer(value, buf, max_depth) ! throw .msgpack(E)
+            return try_encode_buffer_with(value, buf, options) ! throw .msgpack(E)
         }
         default => {
             let buf = ByteBuffer.new(128)
-            try_encode_buffer(value, buf, max_depth) ! throw .msgpack(E)
+            try_encode_buffer_with(value, buf, options) ! throw .msgpack(E)
             io.write_all(out, buf) ! throw .io(E)
             return buf.length
         }
@@ -113,27 +152,42 @@ use valk.mem
 + class Encoder {
     /// Underlying output buffer.
     + buffer: ByteBuffer
+    /// Encoding options applied by `encode` and `try_encode`.
+    + options: EncodeOptions (.{})
 
     /// Creates a new encoder backed by a fresh `ByteBuffer`.
     + static fn new(capacity: uint (128)) Encoder {
-        return Encoder { buffer: ByteBuffer.new(capacity) }
+        return Encoder { buffer: ByteBuffer.new(capacity), options: EncodeOptions {} }
+    }
+
+    /// Creates a new encoder backed by a fresh `ByteBuffer` with custom `options`.
+    + static fn new_with(options: EncodeOptions, capacity: uint (128)) Encoder {
+        return Encoder { buffer: ByteBuffer.new(capacity), options: options }
     }
 
     /// Creates an encoder that appends directly to an existing `ByteBuffer`.
     + static fn to_buffer(buffer: ByteBuffer) Encoder {
-        return Encoder { buffer: buffer }
+        return Encoder { buffer: buffer, options: EncodeOptions {} }
+    }
+
+    /// Creates an encoder that appends directly to `buffer` with custom `options`.
+    + static fn to_buffer_with(buffer: ByteBuffer, options: EncodeOptions) Encoder {
+        return Encoder { buffer: buffer, options: options }
     }
 
     /// Encodes `value` and appends it to the stream.
     + fn encode[T](value: T) {
+        let lim = clamp_depth(this.options.max_depth)
         let stack: [uint x MAX_DEPTH] = { 0... }
         let s: local mut &[uint] = &stack
-        write_typed(value, this.buffer, 0, s, 0)
+        write_typed(value, this.buffer, 0, lim, s, 0, this.options)
     }
 
     /// Fallibly encodes `value` and appends it to the stream; rolls back on error.
     + fn try_encode(value: $T, max_depth: uint (MAX_DEPTH)) !Error {
-        try_encode_buffer(value, this.buffer, max_depth) !>
+        let opts = this.options
+        if max_depth != MAX_DEPTH : opts.max_depth = max_depth
+        try_encode_buffer_with(value, this.buffer, opts) !>
     }
 
     /// Writes a MessagePack `nil` (`0xc0`).
@@ -164,6 +218,12 @@ use valk.mem
     /// Writes a 64-bit IEEE 754 float (`0xcb`).
     + fn write_f64(v: f64) {
         write_f64(this.buffer, v)
+    }
+
+    /// Writes `v` as a 32-bit float (`0xca`) if lossless, or a 64-bit float (`0xcb`) otherwise.
+    + fn write_f64_compact(v: f64) {
+        if f64_fits_f32_exact(v) : write_f32(this.buffer, v.to(f32))
+        else : write_f64(this.buffer, v)
     }
 
     /// Writes a UTF-8 string (`fixstr` / `str 8` / `str 16` / `str 32`).
@@ -239,6 +299,154 @@ use valk.mem
     /// Clears the underlying buffer for reuse.
     + fn clear() {
         this.buffer.clear()
+    }
+
+    /// Resets the encoder buffer for reuse (retains allocated capacity).
+    + fn reset() {
+        this.buffer.clear()
+    }
+}
+
+/// Buffered streaming MessagePack encoder writing to any `io.Writer` (files, sockets, pipes).
+///
+/// Batches encoded values into an internal reusable `ByteBuffer` and flushes automatically once
+/// the buffer reaches `buffer_size`. Always call `flush()` when done writing to drain remaining
+/// buffered bytes to the underlying `io.Writer`.
++ class StreamEncoder {
+    - writer: io.Writer
+    /// Encoding options applied to every encoded value.
+    + options: EncodeOptions
+    - buf: ByteBuffer
+    - flush_threshold: uint
+    - flushed: uint (0)
+
+    /// Creates a new buffered streaming encoder targeting `writer`.
+    + static fn new(writer: io.Writer, options: EncodeOptions (.{}), buffer_size: uint (4096)) StreamEncoder {
+        let cap = buffer_size < 64 ? 64 : buffer_size
+        return StreamEncoder {
+            writer: writer
+            options: options
+            buf: ByteBuffer.new(cap)
+            flush_threshold: buffer_size
+            flushed: 0
+        }
+    }
+
+    /// Total bytes written (both flushed and currently buffered).
+    + get bytes_written: uint {
+        return this.flushed + this.buf.length
+    }
+
+    /// Number of bytes currently buffered awaiting `flush()`.
+    + get buffered_bytes: uint {
+        return this.buf.length
+    }
+
+    /// Replaces the target `io.Writer`, clears any buffered bytes, and resets counters while retaining buffer capacity.
+    + fn reset(writer: io.Writer) {
+        this.writer = writer
+        this.buf.clear()
+        this.flushed = 0
+    }
+
+    /// Flushes all buffered bytes to the underlying `io.Writer`.
+    + fn flush() !io.IoError {
+        if this.buf.length == 0 : return
+        io.write_all(this.writer, this.buf) !>
+        this.flushed += this.buf.length
+        this.buf.clear()
+    }
+
+    - fn flush_if_needed() !StreamError {
+        if this.flush_threshold == 0 || this.buf.length >= this.flush_threshold {
+            this.flush() ! throw .io(E)
+        }
+    }
+
+    /// Fallibly encodes `value` into the stream buffer and auto-flushes when full.
+    + fn encode(value: $T) !StreamError {
+        try_encode_buffer_with(value, this.buf, this.options) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a MessagePack `nil` (`0xc0`).
+    + fn write_nil() !StreamError {
+        write_nil(this.buf)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a MessagePack boolean.
+    + fn write_bool(v: bool) !StreamError {
+        write_bool(this.buf, v)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a signed 64-bit integer in shortest MessagePack form.
+    + fn write_int(v: i64) !StreamError {
+        write_int(this.buf, v)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes an unsigned 64-bit integer in shortest MessagePack form.
+    + fn write_uint(v: u64) !StreamError {
+        write_uint(this.buf, v)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a 32-bit IEEE 754 float (`0xca`).
+    + fn write_f32(v: f32) !StreamError {
+        write_f32(this.buf, v)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a 64-bit IEEE 754 float (`0xcb`, or `0xca` when `options.compact_floats` is true and lossless).
+    + fn write_f64(v: f64) !StreamError {
+        write_f64_opts(this.buf, v, this.options)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a UTF-8 string (`fixstr` / `str 8` / `str 16` / `str 32`).
+    + fn write_str(v: local &[u8]) !StreamError {
+        try_write_str(this.buf, v) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes raw binary bytes (`bin 8` / `bin 16` / `bin 32`).
+    + fn write_bin(v: local &[u8]) !StreamError {
+        try_write_bin(this.buf, v) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes an extension value (`fixext 1/2/4/8/16` or `ext 8/16/32`).
+    + fn write_ext(ext_type: i8, data: local &[u8]) !StreamError {
+        try_write_ext(this.buf, ext_type, data) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a MessagePack Timestamp (`ext` type `-1`) in shortest 32/64/96-bit form.
+    + fn write_timestamp(ts: Timestamp) !StreamError {
+        try_write_timestamp(this.buf, ts) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes an array header for `count` upcoming elements (`fixarray` / `array 16` / `array 32`).
+    + fn write_array_header(count: uint) !StreamError {
+        try_write_array_header(this.buf, count) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Writes a map header for `count` upcoming key/value pairs (`fixmap` / `map 16` / `map 32`).
+    + fn write_map_header(count: uint) !StreamError {
+        try_write_map_header(this.buf, count) ! throw .msgpack(E)
+        this.flush_if_needed() !>
+    }
+
+    /// Appends raw pre-encoded MessagePack bytes verbatim.
+    + fn write_raw(data: local &[u8]) !StreamError {
+        if data.length > 0 {
+            this.buf.write(data)
+            this.flush_if_needed() !>
+        }
     }
 }
 
@@ -356,6 +564,14 @@ fn write_f32(buf: ByteBuffer, v: f32) {
 fn write_f64(buf: ByteBuffer, v: f64) {
     buf.write_byte(0xcb)
     buf.write_f64_be(v)
+}
+
+fn write_f64_opts(buf: ByteBuffer, v: f64, opts: EncodeOptions) $inline {
+    if opts.compact_floats && f64_fits_f32_exact(v) {
+        write_f32(buf, v.to(f32))
+    } else {
+        write_f64(buf, v)
+    }
 }
 
 fn try_write_str_header(buf: ByteBuffer, len: uint) !Error {
@@ -523,7 +739,15 @@ fn write_timestamp(buf: ByteBuffer, ts: Timestamp) {
     try_write_timestamp(buf, ts) ! panic(E.message)
 }
 
-fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint], stack_len: uint) {
+fn sorted_entries(items: Array[MapEntry]) Array[MapEntry] {
+    let copy = items.copy()
+    copy.sort(fn(a: MapEntry, b: MapEntry) bool {
+        return compare_canonical_keys(b.key, a.key)
+    })
+    return copy
+}
+
+fn write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], stack_len: uint, opts: EncodeOptions) {
     match v.kind {
         Kind.nil => write_nil(buf)
         Kind.bool => write_bool(buf, v.bool)
@@ -531,7 +755,7 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint],
         Kind.uint => write_uint(buf, v.uint)
         Kind.float => {
             if v.is_float32 : write_f32(buf, v.float32)
-            else : write_f64(buf, v.float)
+            else : write_f64_opts(buf, v.float, opts)
         }
         Kind.str => write_str(buf, v.str)
         Kind.bin => write_bin(buf, v.bin)
@@ -540,7 +764,7 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint],
             write_ext(buf, ext.type, ext.data)
         }
         Kind.array => {
-            if depth >= MAX_DEPTH {
+            if depth >= max_depth {
                 write_nil(buf)
                 return
             }
@@ -553,11 +777,11 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint],
             if stack_len < stack.length : stack.set(stack_len, node) _
             write_array_header(buf, items.length)
             each items as item {
-                write_value(item, buf, depth + 1, stack, stack_len + 1)
+                write_value(item, buf, depth + 1, max_depth, stack, stack_len + 1, opts)
             }
         }
         Kind.map => {
-            if depth >= MAX_DEPTH {
+            if depth >= max_depth {
                 write_nil(buf)
                 return
             }
@@ -569,15 +793,16 @@ fn write_value(v: Value, buf: ByteBuffer, depth: uint, stack: local mut &[uint],
             }
             if stack_len < stack.length : stack.set(stack_len, node) _
             write_map_header(buf, items.length)
-            each items as entry {
-                write_value(entry.key, buf, depth + 1, stack, stack_len + 1)
-                write_value(entry.value, buf, depth + 1, stack, stack_len + 1)
+            let iter = (opts.sort_map_keys && items.length > 1) ? sorted_entries(items) : items
+            each iter as entry {
+                write_value(entry.key, buf, depth + 1, max_depth, stack, stack_len + 1, opts)
+                write_value(entry.value, buf, depth + 1, max_depth, stack, stack_len + 1, opts)
             }
         }
     }
 }
 
-fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint, opts: EncodeOptions) !Error {
     match v.kind {
         Kind.nil => write_nil(buf)
         Kind.bool => write_bool(buf, v.bool)
@@ -585,7 +810,7 @@ fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stac
         Kind.uint => write_uint(buf, v.uint)
         Kind.float => {
             if v.is_float32 : write_f32(buf, v.float32)
-            else : write_f64(buf, v.float)
+            else : write_f64_opts(buf, v.float, opts)
         }
         Kind.str => try_write_str(buf, v.str) !>
         Kind.bin => try_write_bin(buf, v.bin) !>
@@ -607,7 +832,7 @@ fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stac
                 throw E
             }
             each items as item {
-                try_write_value(item, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                try_write_value(item, buf, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }
@@ -627,12 +852,13 @@ fn try_write_value(v: Value, buf: ByteBuffer, depth: uint, max_depth: uint, stac
                 cycle_pop_checked(stack, overflow, stack_len)
                 throw E
             }
-            each items as entry {
-                try_write_value(entry.key, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            let iter = (opts.sort_map_keys && items.length > 1) ? sorted_entries(items) : items
+            each iter as entry {
+                try_write_value(entry.key, buf, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }
-                try_write_value(entry.value, buf, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                try_write_value(entry.value, buf, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }
@@ -757,6 +983,14 @@ fn slice_write_f64(out: local mut &[u8], pos: local mut &uint, v: f64) !Error {
     slice_write_u64_be(out, pos, bits) !>
 }
 
+fn slice_write_f64_opts(out: local mut &[u8], pos: local mut &uint, v: f64, opts: EncodeOptions) !Error $inline {
+    if opts.compact_floats && f64_fits_f32_exact(v) {
+        slice_write_f32(out, pos, v.to(f32)) !>
+    } else {
+        slice_write_f64(out, pos, v) !>
+    }
+}
+
 fn slice_write_str(out: local mut &[u8], pos: local mut &uint, s: local &[u8]) !Error {
     let len = s.length
     if len <= 31 {
@@ -873,7 +1107,7 @@ fn slice_write_timestamp(out: local mut &[u8], pos: local mut &uint, ts: Timesta
     }
 }
 
-fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint, opts: EncodeOptions) !Error {
     match v.kind {
         Kind.nil => slice_write_nil(out, pos) !>
         Kind.bool => slice_write_bool(out, pos, v.bool) !>
@@ -881,7 +1115,7 @@ fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth
         Kind.uint => slice_write_uint(out, pos, v.uint) !>
         Kind.float => {
             if v.is_float32 : slice_write_f32(out, pos, v.float32) !>
-            else : slice_write_f64(out, pos, v.float) !>
+            else : slice_write_f64_opts(out, pos, v.float, opts) !>
         }
         Kind.str => slice_write_str(out, pos, v.str) !>
         Kind.bin => slice_write_bin(out, pos, v.bin) !>
@@ -903,7 +1137,7 @@ fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth
                 throw E
             }
             each items as item {
-                slice_write_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                slice_write_value(item, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }
@@ -923,12 +1157,13 @@ fn slice_write_value(v: Value, out: local mut &[u8], pos: local mut &uint, depth
                 cycle_pop_checked(stack, overflow, stack_len)
                 throw E
             }
-            each items as entry {
-                slice_write_value(entry.key, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+            let iter = (opts.sort_map_keys && items.length > 1) ? sorted_entries(items) : items
+            each iter as entry {
+                slice_write_value(entry.key, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }
-                slice_write_value(entry.value, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                slice_write_value(entry.value, out, pos, depth + 1, max_depth, stack, overflow, stack_len + 1, opts) ! {
                     cycle_pop_checked(stack, overflow, stack_len)
                     throw E
                 }

@@ -1,0 +1,632 @@
+use valk.crypto
+use valk.io
+use valk.json
+
+/// Transcodes a single MessagePack value in `data` directly into RFC 8259 JSON text without
+/// constructing an intermediate `Value` tree.
+///
+/// Conversion rules:
+/// - `nil` -> `null`, `bool` -> `true`/`false`, `int`/`uint` -> exact integer digits, `float` -> JSON number
+/// - `str` -> escaped JSON string
+/// - `bin` -> standard base64-encoded JSON string
+/// - `ext` type `-1` (Timestamp) -> RFC 3339 UTC string (or `{"$ext":{"type":-1,"data":"..."}}` if malformed/out of range)
+/// - Other `ext` -> `{"$ext":{"type":N,"data":"<base64>"}}`
+/// - `map` keys: strings, integers, booleans, and `nil` are stringified as JSON keys; compound keys throw `.type_mismatch`
+/// - Non-finite floats (`NaN`, `±Infinity`) throw `.invalid_format` (invalid in JSON)
+///
+/// Enforces all safety limits and validation flags in `options`, including trailing-byte detection.
++ fn to_json(data: local &[u8], options: DecodeOptions (.{})) String !Error {
+    let out = ByteBuffer.new(data.length + 32)
+    transcode_wire_to_json(data, out, options) !>
+    return out.into_string()
+}
+
+/// Transcodes a single MessagePack value in `data` directly into JSON and writes it to `out`,
+/// returning the number of JSON bytes written.
+///
+/// Fast-paths `ByteBuffer` targets directly and rolls back on error.
++ fn to_json_into(data: local &[u8], out: io.Writer, options: DecodeOptions (.{})) uint !StreamError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            transcode_wire_to_json(data, buf, options) ! {
+                buf.truncate(before)
+                throw .msgpack(E)
+            }
+            return buf.length - before
+        }
+        default => {
+            let buf = ByteBuffer.new(data.length + 32)
+            transcode_wire_to_json(data, buf, options) ! throw .msgpack(E)
+            io.write_all(out, buf) ! throw .io(E)
+            return buf.length
+        }
+    }
+}
+
+/// Parses RFC 8259 JSON text and encodes it directly into compact MessagePack bytes.
+///
+/// Honors `options` (such as `compact_floats`, `sort_map_keys`, and `max_depth`).
++ fn from_json(json_str: local &[u8], options: EncodeOptions (.{})) String !Error {
+    let jv = parse_json_mapped(json_str, options.max_depth) !>
+    return try_encode_with(jv, options) !>
+}
+
+/// Parses RFC 8259 JSON text, encodes it into MessagePack bytes using `options`, and writes
+/// them to `out`, returning the number of MessagePack bytes written.
++ fn from_json_into(json_str: local &[u8], out: io.Writer, options: EncodeOptions (.{})) uint !StreamError {
+    let jv = parse_json_mapped(json_str, options.max_depth) ! throw .msgpack(E)
+    return try_encode_into_with(jv, out, options) !>
+}
+
+extend Value {
+    /// Formats this MessagePack `Value` as RFC 8259 JSON text.
+    ///
+    /// Throws `.invalid_format` on non-finite floats (`NaN`, `±Infinity`), `.depth_limit` on
+    /// cyclic values or depth exceeding `MAX_DEPTH`, and `.type_mismatch` on non-scalar map keys.
+    + fn to_json() String !Error {
+        let out = ByteBuffer.new(64)
+        let stack: [uint x MAX_DEPTH] = { 0... }
+        let s: local mut &[uint] = &stack
+        let overflow: ?Array[uint] = null
+        write_value_as_json(this, out, 0, MAX_DEPTH, s, &overflow, 0) !>
+        return out.into_string()
+    }
+
+    /// Formats this MessagePack `Value` as JSON and writes it to `out`, returning bytes written.
+    + fn to_json_into(out: io.Writer) uint !StreamError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                let stack: [uint x MAX_DEPTH] = { 0... }
+                let s: local mut &[uint] = &stack
+                let overflow: ?Array[uint] = null
+                write_value_as_json(this, buf, 0, MAX_DEPTH, s, &overflow, 0) ! {
+                    buf.truncate(before)
+                    throw .msgpack(E)
+                }
+                return buf.length - before
+            }
+            default => {
+                let buf = ByteBuffer.new(64)
+                let stack: [uint x MAX_DEPTH] = { 0... }
+                let s: local mut &[uint] = &stack
+                let overflow: ?Array[uint] = null
+                write_value_as_json(this, buf, 0, MAX_DEPTH, s, &overflow, 0) ! throw .msgpack(E)
+                io.write_all(out, buf) ! throw .io(E)
+                return buf.length
+            }
+        }
+    }
+
+    /// Converts this MessagePack `Value` into a `valk.json.Value` (cycle-safe).
+    + fn to_json_value() json.Value {
+        return value_to_json(this)
+    }
+
+    /// Parses RFC 8259 JSON text into a MessagePack `Value`.
+    + static fn from_json(json_str: local &[u8]) Value !Error {
+        let jv = parse_json_mapped(json_str, MAX_DEPTH) !>
+        return from(jv)
+    }
+}
+
+fn parse_json_mapped(json_str: local &[u8], max_depth: uint) json.Value !Error {
+    let lim = clamp_depth(max_depth)
+    return json.decode(json_str, lim) ! {
+        match E {
+            .too_deep(msg, idx) => throw .depth_limit(msg, idx)
+            .too_large(msg, idx) => throw .invalid_format(msg, idx)
+            .invalid(msg, idx, _) => throw .invalid_format(msg, idx)
+        }
+    }
+}
+
+// ============================================================================
+// Wire -> JSON direct transcoding (zero intermediate DOM)
+// ============================================================================
+
+fn transcode_wire_to_json(data: local &[u8], out: ByteBuffer, opts: DecodeOptions) !Error {
+    let pos: uint = 0
+    let elements: uint = 0
+    wire_value_to_json(data, &pos, 0, &elements, opts, out) !>
+    if pos < data.length {
+        throw .trailing_data("Unexpected trailing bytes after MessagePack value", pos)
+    }
+}
+
+fn wire_value_to_json(data: local &[u8], pos: local mut &uint, depth: uint, elements: local mut &uint, opts: DecodeOptions, out: ByteBuffer) !Error {
+    let start = pos[0]
+    count_element(elements, opts, start) !>
+    let tag = read_u8(data, pos) !>
+
+    if tag <= 0x7f {
+        out.write_int_ascii(tag.to(int))
+        return
+    }
+    if tag >= 0xe0 {
+        out.write_int_ascii(tag.to(i8).to(int))
+        return
+    }
+    if tag <= 0x8f {
+        wire_map_to_json(data, pos, (tag & 0x0f).to(uint), depth, elements, opts, out, start) !>
+        return
+    }
+    if tag <= 0x9f {
+        wire_array_to_json(data, pos, (tag & 0x0f).to(uint), depth, elements, opts, out, start) !>
+        return
+    }
+    if tag <= 0xbf {
+        let len = (tag & 0x1f).to(uint)
+        wire_str_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+
+    if tag == 0xc0 { out.write("null"); return }
+    if tag == 0xc1 : throw .invalid_format("Invalid MessagePack format byte 0xc1", start)
+    if tag == 0xc2 { out.write("false"); return }
+    if tag == 0xc3 { out.write("true"); return }
+
+    if tag == 0xc4 {
+        let len = (read_u8(data, pos) !>).to(uint)
+        wire_bin_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xc5 {
+        let len = (read_u16_be(data, pos) !>).to(uint)
+        wire_bin_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xc6 {
+        let len = (read_u32_be(data, pos) !>).to(uint)
+        wire_bin_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+
+    if tag == 0xc7 {
+        let len = (read_u8(data, pos) !>).to(uint)
+        wire_ext_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xc8 {
+        let len = (read_u16_be(data, pos) !>).to(uint)
+        wire_ext_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xc9 {
+        let len = (read_u32_be(data, pos) !>).to(uint)
+        wire_ext_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+
+    if tag == 0xca {
+        let v = f32_from_bits(read_u32_be(data, pos) !>).to(f64)
+        write_json_f64(v, out, start) !>
+        return
+    }
+    if tag == 0xcb {
+        let v = f64_from_bits(read_u64_be(data, pos) !>)
+        write_json_f64(v, out, start) !>
+        return
+    }
+
+    if tag == 0xcc { out.write_uint_ascii((read_u8(data, pos) !>).to(uint)); return }
+    if tag == 0xcd { out.write_uint_ascii((read_u16_be(data, pos) !>).to(uint)); return }
+    if tag == 0xce { out.write_uint_ascii((read_u32_be(data, pos) !>).to(uint)); return }
+    if tag == 0xcf { out.write_uint_ascii((read_u64_be(data, pos) !>).to(uint)); return }
+
+    if tag == 0xd0 { out.write_int_ascii((read_u8(data, pos) !>).to(i8).to(int)); return }
+    if tag == 0xd1 { out.write_int_ascii((read_u16_be(data, pos) !>).to(i16).to(int)); return }
+    if tag == 0xd2 { out.write_int_ascii((read_u32_be(data, pos) !>).to(i32).to(int)); return }
+    if tag == 0xd3 { out.write_int_ascii((read_u64_be(data, pos) !>).to(i64).to(int)); return }
+
+    if tag == 0xd4 { wire_ext_to_json(data, pos, 1, opts, out, start) !>; return }
+    if tag == 0xd5 { wire_ext_to_json(data, pos, 2, opts, out, start) !>; return }
+    if tag == 0xd6 { wire_ext_to_json(data, pos, 4, opts, out, start) !>; return }
+    if tag == 0xd7 { wire_ext_to_json(data, pos, 8, opts, out, start) !>; return }
+    if tag == 0xd8 { wire_ext_to_json(data, pos, 16, opts, out, start) !>; return }
+
+    if tag == 0xd9 {
+        let len = (read_u8(data, pos) !>).to(uint)
+        wire_str_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xda {
+        let len = (read_u16_be(data, pos) !>).to(uint)
+        wire_str_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+    if tag == 0xdb {
+        let len = (read_u32_be(data, pos) !>).to(uint)
+        wire_str_to_json(data, pos, len, opts, out, start) !>
+        return
+    }
+
+    if tag == 0xdc {
+        let count = (read_u16_be(data, pos) !>).to(uint)
+        wire_array_to_json(data, pos, count, depth, elements, opts, out, start) !>
+        return
+    }
+    if tag == 0xdd {
+        let count = (read_u32_be(data, pos) !>).to(uint)
+        wire_array_to_json(data, pos, count, depth, elements, opts, out, start) !>
+        return
+    }
+    if tag == 0xde {
+        let count = (read_u16_be(data, pos) !>).to(uint)
+        wire_map_to_json(data, pos, count, depth, elements, opts, out, start) !>
+        return
+    }
+    if tag == 0xdf {
+        let count = (read_u32_be(data, pos) !>).to(uint)
+        wire_map_to_json(data, pos, count, depth, elements, opts, out, start) !>
+        return
+    }
+
+    throw .invalid_format("Unknown MessagePack format byte", start)
+}
+
+fn wire_str_to_json(data: local &[u8], pos: local mut &uint, len: uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    let p = pos[0]
+    if len > remaining_bytes(data, p) {
+        throw .truncated("Unexpected end of input while reading string payload", p)
+    }
+    if opts.max_string_bytes > 0 && len > opts.max_string_bytes {
+        throw .invalid_format("MessagePack string exceeds max_string_bytes limit", start)
+    }
+    let slice = data.view(p, len)
+    if opts.validate_utf8 && len > 0 && !is_valid_utf8(slice) {
+        throw .invalid_format("Invalid UTF-8 in MessagePack string", start)
+    }
+    pos[0] = p + len
+    write_json_escaped_str(slice, out)
+}
+
+fn wire_bin_to_json(data: local &[u8], pos: local mut &uint, len: uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    let p = pos[0]
+    if len > remaining_bytes(data, p) {
+        throw .truncated("Unexpected end of input while reading binary payload", p)
+    }
+    if opts.max_payload_bytes > 0 && len > opts.max_payload_bytes {
+        throw .invalid_format("MessagePack payload exceeds max_payload_bytes limit", start)
+    }
+    let slice = data.view(p, len)
+    pos[0] = p + len
+    write_json_base64(slice, out)
+}
+
+fn wire_ext_to_json(data: local &[u8], pos: local mut &uint, len: uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    let ext_type = (read_u8(data, pos) !>).to(i8)
+    let p = pos[0]
+    if len > remaining_bytes(data, p) {
+        throw .truncated("Unexpected end of input while reading extension payload", p)
+    }
+    if opts.max_payload_bytes > 0 && len > opts.max_payload_bytes {
+        throw .invalid_format("MessagePack payload exceeds max_payload_bytes limit", start)
+    }
+    let slice = data.view(p, len)
+    pos[0] = p + len
+    write_json_ext(ext_type, slice, out)
+}
+
+fn wire_array_to_json(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, elements: local mut &uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    if depth >= clamp_depth(opts.max_depth) {
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
+    }
+    check_collection_size(count, opts, start) !>
+    if count > remaining_bytes(data, pos[0]) {
+        throw .truncated("Unexpected end of input while decoding array", pos[0])
+    }
+    out.write_byte('[')
+    let i: uint = 0
+    while i < count {
+        if i > 0 : out.write_byte(',')
+        wire_value_to_json(data, pos, depth + 1, elements, opts, out) !>
+        i++
+    }
+    out.write_byte(']')
+}
+
+fn wire_map_to_json(data: local &[u8], pos: local mut &uint, count: uint, depth: uint, elements: local mut &uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    if depth >= clamp_depth(opts.max_depth) {
+        throw .depth_limit("Maximum container nesting depth exceeded", start)
+    }
+    check_collection_size(count, opts, start) !>
+    if count > remaining_bytes(data, pos[0]) / 2 {
+        throw .truncated("Unexpected end of input while decoding map", pos[0])
+    }
+    out.write_byte('{')
+    let seen: ?HashSet[String] = null
+    let key_buf: ?ByteBuffer = null
+    let i: uint = 0
+    while i < count {
+        if i > 0 : out.write_byte(',')
+        let key_off = pos[0]
+        if opts.reject_duplicate_keys {
+            let kb = key_buf
+            if !isset(kb) {
+                let fresh = ByteBuffer.new(32)
+                key_buf = fresh
+                kb = fresh
+            }
+            kb.clear()
+            wire_map_key_to_json(data, pos, elements, opts, kb, key_off) !>
+            let key_json = kb.to_string()
+            let set = seen
+            if !isset(set) {
+                let fresh_set = HashSet[String]{}
+                seen = fresh_set
+                set = fresh_set
+            }
+            if set.has(key_json) {
+                throw .invalid_format("Duplicate map key", key_off)
+            }
+            set.add(key_json)
+            out.write(key_json)
+        } else {
+            wire_map_key_to_json(data, pos, elements, opts, out, key_off) !>
+        }
+        out.write_byte(':')
+        wire_value_to_json(data, pos, depth + 1, elements, opts, out) !>
+        i++
+    }
+    out.write_byte('}')
+}
+
+fn wire_map_key_to_json(data: local &[u8], pos: local mut &uint, elements: local mut &uint, opts: DecodeOptions, out: ByteBuffer, start: uint) !Error {
+    count_element(elements, opts, start) !>
+    let tag = read_u8(data, pos) !>
+    if tag >= 0xa0 && tag <= 0xbf {
+        wire_str_to_json(data, pos, (tag & 0x1f).to(uint), opts, out, start) !>
+        return
+    }
+    if tag == 0xd9 {
+        wire_str_to_json(data, pos, (read_u8(data, pos) !>).to(uint), opts, out, start) !>
+        return
+    }
+    if tag == 0xda {
+        wire_str_to_json(data, pos, (read_u16_be(data, pos) !>).to(uint), opts, out, start) !>
+        return
+    }
+    if tag == 0xdb {
+        wire_str_to_json(data, pos, (read_u32_be(data, pos) !>).to(uint), opts, out, start) !>
+        return
+    }
+    if tag == 0xc0 { out.write("\"null\""); return }
+    if tag == 0xc1 : throw .invalid_format("Invalid MessagePack format byte 0xc1", start)
+    if tag == 0xc2 { out.write("\"false\""); return }
+    if tag == 0xc3 { out.write("\"true\""); return }
+    if tag <= 0x7f {
+        out.write_byte('"')
+        out.write_int_ascii(tag.to(int))
+        out.write_byte('"')
+        return
+    }
+    if tag >= 0xe0 {
+        out.write_byte('"')
+        out.write_int_ascii(tag.to(i8).to(int))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xcc {
+        out.write_byte('"')
+        out.write_uint_ascii((read_u8(data, pos) !>).to(uint))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xcd {
+        out.write_byte('"')
+        out.write_uint_ascii((read_u16_be(data, pos) !>).to(uint))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xce {
+        out.write_byte('"')
+        out.write_uint_ascii((read_u32_be(data, pos) !>).to(uint))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xcf {
+        out.write_byte('"')
+        out.write_uint_ascii((read_u64_be(data, pos) !>).to(uint))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xd0 {
+        out.write_byte('"')
+        out.write_int_ascii((read_u8(data, pos) !>).to(i8).to(int))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xd1 {
+        out.write_byte('"')
+        out.write_int_ascii((read_u16_be(data, pos) !>).to(i16).to(int))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xd2 {
+        out.write_byte('"')
+        out.write_int_ascii((read_u32_be(data, pos) !>).to(i32).to(int))
+        out.write_byte('"')
+        return
+    }
+    if tag == 0xd3 {
+        out.write_byte('"')
+        out.write_int_ascii((read_u64_be(data, pos) !>).to(i64).to(int))
+        out.write_byte('"')
+        return
+    }
+    throw .type_mismatch("Cannot convert non-scalar MessagePack map key to JSON object key")
+}
+
+// ============================================================================
+// Value -> JSON serializer
+// ============================================================================
+
+fn write_value_as_json(v: Value, out: ByteBuffer, depth: uint, max_depth: uint, stack: local mut &[uint], overflow: local mut &?Array[uint], stack_len: uint) !Error {
+    match v.kind {
+        Kind.nil => out.write("null")
+        Kind.bool => out.write(v.bool ? "true" : "false")
+        Kind.int => out.write_int_ascii(v.int.to(int))
+        Kind.uint => out.write_uint_ascii(v.uint.to(uint))
+        Kind.float => write_json_f64(v.float, out, 0) !>
+        Kind.str => write_json_escaped_str(v.str, out)
+        Kind.bin => write_json_base64(v.bin, out)
+        Kind.ext => {
+            let ext = v.ext
+            write_json_ext(ext.type, ext.data, out)
+        }
+        Kind.array => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while converting to JSON", 0)
+            }
+            let items = v.array
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while converting array to JSON", 0)
+            }
+            out.write_byte('[')
+            let i: uint = 0
+            while i < items.length {
+                if i > 0 : out.write_byte(',')
+                let item = items.get(i) ! Value.nil()
+                write_value_as_json(item, out, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                i++
+            }
+            out.write_byte(']')
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+        Kind.map => {
+            if depth >= max_depth {
+                throw .depth_limit("Maximum container nesting depth exceeded while converting to JSON", 0)
+            }
+            let items = v.entries
+            let node = pointer_identity(items)
+            if !cycle_push_checked(stack, overflow, stack_len, node) {
+                throw .depth_limit("Cyclic reference detected while converting map to JSON", 0)
+            }
+            out.write_byte('{')
+            let i: uint = 0
+            while i < items.length {
+                if i > 0 : out.write_byte(',')
+                let entry = items.get(i) ! break
+                write_value_map_key_json(entry.key, out) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                out.write_byte(':')
+                write_value_as_json(entry.value, out, depth + 1, max_depth, stack, overflow, stack_len + 1) ! {
+                    cycle_pop_checked(stack, overflow, stack_len)
+                    throw E
+                }
+                i++
+            }
+            out.write_byte('}')
+            cycle_pop_checked(stack, overflow, stack_len)
+        }
+    }
+}
+
+fn write_value_map_key_json(key: Value, out: ByteBuffer) !Error {
+    match key.kind {
+        Kind.str => write_json_escaped_str(key.str, out)
+        Kind.int => {
+            out.write_byte('"')
+            out.write_int_ascii(key.int.to(int))
+            out.write_byte('"')
+        }
+        Kind.uint => {
+            out.write_byte('"')
+            out.write_uint_ascii(key.uint.to(uint))
+            out.write_byte('"')
+        }
+        Kind.bool => out.write(key.bool ? "\"true\"" : "\"false\"")
+        Kind.nil => out.write("\"null\"")
+        default => throw .type_mismatch("Cannot convert non-scalar MessagePack map key to JSON object key")
+    }
+}
+
+// ============================================================================
+// JSON formatting primitives (bulk-copy unescaped spans)
+// ============================================================================
+
+fn write_json_f64(v: f64, out: ByteBuffer, offset: uint) !Error {
+    // Reject NaN and ±Infinity (RFC 8259 JSON forbids non-finite numbers)
+    if v != v || (v - v) != 0.0 {
+        throw .invalid_format("Non-finite float cannot be represented in JSON", offset)
+    }
+    out.write_f64_ascii_shortest(v)
+}
+
+fn write_json_base64(bytes: local &[u8], out: ByteBuffer) {
+    out.write_byte('"')
+    if bytes.length > 0 {
+        crypto.base64_encode_into(bytes, out) _
+    }
+    out.write_byte('"')
+}
+
+fn write_json_ext(ext_type: i8, data: local &[u8], out: ByteBuffer) {
+    if ext_type == TIMESTAMP_EXT_TYPE {
+        let ts = Timestamp.from_ext_bytes(ext_type, data) ! {
+            write_json_ext_object(ext_type, data, out)
+            return
+        }
+        let iso = ts.to_iso8601() ! {
+            write_json_ext_object(ext_type, data, out)
+            return
+        }
+        out.write_byte('"')
+        out.write(iso)
+        out.write_byte('"')
+        return
+    }
+    write_json_ext_object(ext_type, data, out)
+}
+
+fn write_json_ext_object(ext_type: i8, data: local &[u8], out: ByteBuffer) {
+    out.write("{\"$ext\":{\"type\":")
+    out.write_int_ascii(ext_type.to(int))
+    out.write(",\"data\":")
+    write_json_base64(data, out)
+    out.write("}}")
+}
+
+fn write_json_escaped_str(s: local &[u8], out: ByteBuffer) {
+    let digits = "0123456789abcdef"
+    out.write_byte('"')
+    let len = s.length
+    let span_start: uint = 0
+    let i: uint = 0
+    while i < len {
+        let b = s.get(i) ! 0
+        if b >= 0x20 && b != '"' && b != '\\' {
+            i++
+            continue
+        }
+        if i > span_start {
+            out.write(s.view(span_start, i - span_start))
+        }
+        if b == '"' { out.write("\\\"") }
+        else if b == '\\' { out.write("\\\\") }
+        else if b == '\b' { out.write("\\b") }
+        else if b == '\f' { out.write("\\f") }
+        else if b == '\n' { out.write("\\n") }
+        else if b == '\r' { out.write("\\r") }
+        else if b == '\t' { out.write("\\t") }
+        else {
+            out.write("\\u00")
+            out.write_byte(digits[(b >> 4).to(uint)])
+            out.write_byte(digits[(b & 0x0f).to(uint)])
+        }
+        i++
+        span_start = i
+    }
+    if len > span_start {
+        out.write(s.view(span_start, len - span_start))
+    }
+    out.write_byte('"')
+}
