@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-msgpack
 
 ## Quick start
 
-```rust
+```v
 use msgpack
 
 enum Role : String {
@@ -52,7 +52,7 @@ fn main() {
 
 Or inspect schemaless payloads dynamically with `msgpack.Value`:
 
-```rust
+```v
 let val = msgpack.decode(bytes) ! panic(E.message)
 println(val["user_id"].uint)
 let typed = val.to_type[User]() ! panic(E.message)
