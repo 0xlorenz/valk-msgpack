@@ -2,7 +2,7 @@
 
 Fast, spec-complete MessagePack for pure Valk — direct `$tag` struct reflection, zero-copy streaming, JSON interop, and strict DoS protection with zero dependencies.
 
-**[Example](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
